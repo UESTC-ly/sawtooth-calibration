@@ -1,4 +1,5 @@
 importScripts('fit.js')
+importScripts('vertices.js')
 
 function statistics(points, field, names) {
   const distances = []
@@ -119,6 +120,9 @@ function calibrate({images, names, pitch, height, threshold}) {
   if (!(normal <= 5)) throw Error('齿边匹配不稳定，请核对图像、阈值和齿号。')
   checkProjection(params)
   for (const point of samples) point.error = residual(params, point, pitch, height)
+  const vertices = groups.map(group => locateVertices(group, params))
+  const references = vertices.map(frame => frame.filter(v => v.method === 'two_edges'))
+  const checks = []
   const edges = [...new Set(samples.map(p => p.edge))]
   for (const [index, edge] of edges.entries()) {
     postMessage({progress: '正在整边留出验证　' + (index + 1) + ' / ' + edges.length})
@@ -126,6 +130,27 @@ function calibrate({images, names, pitch, height, threshold}) {
     for (const point of samples) {
       if (point.edge === edge) point.held = residual(trial, point, pitch, height)
     }
+    references.forEach((frame, i) => {
+      const targets = frame.filter(v => v.edges.includes(edge))
+      if (!targets.length) return
+      const remaining = groups[i].filter(p => p.edge !== edge)
+      const estimates = locateVertices(remaining, trial)
+      for (const {index, sensor_uv} of targets) {
+        const estimate = estimates.find(v => v.index === index && v.method === 'one_edge')
+        let distance = null
+        if (estimate) {
+          const [x, y] = estimate.sensor_uv
+          distance = Math.hypot(x - sensor_uv[0], y - sensor_uv[1])
+        }
+        checks.push({frame: names[i], hidden_edge: edge, index, distance_px: distance})
+      }
+    })
+  }
+  const distances = checks.map(c => c.distance_px).filter(Number.isFinite)
+  const vertexValidation = {
+    attempts: checks.length, resolved: distances.length, checks,
+    mean_px: distances.length ? distances.reduce((sum, d) => sum + d, 0) / distances.length : null,
+    max_px: distances.length ? Math.max(...distances) : null
   }
   const {region, grids, columns} = coverage(samples)
   const summarize = points => ({
@@ -135,8 +160,10 @@ function calibrate({images, names, pitch, height, threshold}) {
   })
   const report = {
     pitch_mm: pitch, height_mm: height, threshold, columns, normal_rmse_px: normal,
-    ...summarize(samples), sensor_roi: region,
-    frames: groups.map((group, i) => ({name: names[i], ...summarize(group)}))
+    ...summarize(samples), sensor_roi: region, vertex_validation: vertexValidation,
+    frames: groups.map((group, i) => ({
+      name: names[i], ...summarize(group), vertices: vertices[i]
+    }))
   }
   const lines = groups.map(group => group.map(({edge, x, y}) => ({edge, x, y})))
   return {model: model(params, grids, report), report, lines}

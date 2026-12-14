@@ -48,6 +48,8 @@ hr{border:0;border-top:1px solid #e0e7ec;margin:22px 0}
 <div id="screen"><span>导入图像后在这里查看激光轮廓</span></div>
 <p id="status" role="status">固定相机与激光器，平移标定板。齿峰朝上，激光轮廓沿水平方向展开。</p>
 <div id="results" hidden>
+<p id="vertices"></p>
+<p>粉框由可见斜边与齿峰线或齿谷线求交。尖点只用于检查，覆盖范围与误差按实测齿边点计算。</p>
 <div id="metrics" class="metrics"></div>
 <p id="position"></p>
 <p>橙圈表示当前帧拟合残差最大的点。请核对齿边编号，漏掉单条斜边时编号应跳过一位。整齿缺失时请补拍。</p>
@@ -101,7 +103,13 @@ function add(items){
 async function preview(){
   const screen=el('screen'),i=el('frame').selectedIndex,file=files[i],version=++revision
   if(!file){screen.innerHTML='<span>导入图像后在这里查看激光轮廓</span>';return}
-  if(result){screen.replaceChildren(overlays[i]);return}
+  if(result){
+    const frame=result.report.frames[i]
+    const count=method=>frame.vertices.filter(v=>v.method===method).length
+    el('vertices').textContent='黄点 · 双边交点 '+count('two_edges')+'　粉框 · 单边估算 '+count('one_edge')+'　未定位 '+count('unresolved')
+    screen.replaceChildren(overlays[i])
+    return
+  }
   try{
     if(!file.name.toLowerCase().endsWith('.dat')){
       const image=new Image()

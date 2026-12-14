@@ -12,6 +12,7 @@ from pathlib import Path
 from PIL import ImageDraw, ImageFont
 import joint_calibration as joint
 from calibration_region import coverage, segment_residuals
+from vertices import locate
 
 import numpy as np
 from PIL import Image
@@ -111,11 +112,31 @@ def calibrate(paths, pitch, height, threshold=24):
         raise ValueError('投影在传感器范围内可能出现奇点，请检查图像')
     residual = segment_residuals(params, samples, pitch, height)
     held = np.empty_like(residual)
+    vertices = [locate(samples[samples[:,0] == i], params) for i in range(len(names))]
+    references = [{v['index']: v['sensor_uv'] for v in frame if v['method'] == 'two_edges'}
+                  for frame in vertices]
+    checks = []
     edges = np.unique(samples[:, 1]).astype(int)
     for edge in edges:
         select = samples[:, 1] == edge
         trial = joint.fit(samples[~select])
         held[select] = segment_residuals(trial, samples[select], pitch, height)
+        for i, reference in enumerate(references):
+            targets = {edge, edge+1}.intersection(reference)
+            if not targets:
+                continue
+            remaining = samples[(samples[:,0] == i) & ~select]
+            estimated = {v['index']: v['sensor_uv'] for v in locate(remaining, trial)
+                         if v['method'] == 'one_edge'}
+            for index in sorted(targets):
+                distance = None
+                if index in estimated:
+                    distance = float(np.linalg.norm(np.subtract(estimated[index], reference[index])))
+                checks.append(dict(frame=names[i], hidden_edge=int(edge), index=int(index), distance_px=distance))
+    distances = [item['distance_px'] for item in checks if item['distance_px'] is not None]
+    validation = dict(attempts=len(checks), resolved=len(distances), checks=checks,
+                      mean_px=float(np.mean(distances)) if distances else None,
+                      max_px=max(distances, default=None))
     result = joint.model(params, pitch, height, samples)
     fit = statistics(samples, residual, names)
     result['data'].update(CalibrationError=fit['mean_mm'],
@@ -123,21 +144,23 @@ def calibrate(paths, pitch, height, threshold=24):
     region, _ = coverage(samples)
     report = dict(pitch_mm=pitch, height_mm=height, threshold=threshold, points=len(samples),
                   columns=[int(samples[:,2].min()), int(samples[:,2].max())],
-                  normal_rmse_px=joint.rms(pixel), fit=fit,
+                  normal_rmse_px=joint.rms(pixel), fit=fit, vertex_validation=validation,
                   validation=statistics(samples, held, names), sensor_roi=region, frames=[])
     for frame, name in enumerate(names):
         use = samples[:,0] == frame
         report['frames'].append(dict(name=name, points=int(use.sum()),
+            vertices=vertices[frame],
             fit=statistics(samples[use], residual[use], names),
             validation=statistics(samples[use], held[use], names)))
     json.dumps([result, report], allow_nan=False)
     return result, report, samples
 
 
-def preview(path, group, worst):
+def preview(path, group, worst, vertices=()):
     image = read_frame(path)
-    top = max(0, int(group[:,3].min())-95)
-    bottom = min(832, int(group[:,3].max())+96)
+    ys = group[:, 3].tolist() + [v['sensor_uv'][1] for v in vertices if v['sensor_uv']]
+    top = max(0, int(min(ys))-95)
+    bottom = min(832, int(max(ys))+96)
     panel = Image.fromarray(image[top:bottom]).convert('RGB')
     pen = ImageDraw.Draw(panel)
     font = ImageFont.load_default(size=32)
@@ -148,6 +171,22 @@ def preview(path, group, worst):
             pen.line((x, y-top-2, x, y-top+2), fill=color)
         middle = segment[len(segment)//2]
         pen.text((middle[2], middle[3]-top-38), str(int(i)), fill=color, font=font, anchor='mm')
+    for vertex in vertices:
+        if not vertex['sensor_uv']:
+            continue
+        x, y = vertex['sensor_uv']
+        y -= top
+        if vertex['method'] == 'two_edges':
+            pen.ellipse((x-9, y-9, x+9, y+9), fill='#ffdf46')
+        else:
+            edge = vertex['edges'][0]
+            segment = group[group[:,1] == edge]
+            u, v = segment[0 if vertex['index'] == edge else -1, 2:]
+            steps = max(1, int(np.hypot(x-u, y+top-v) / 5))
+            dash = np.linspace((u, v-top), (x, y), steps+1)
+            for a, b in zip(dash[::2], dash[1::2]):
+                pen.line((*a, *b), fill='#ff80db', width=4)
+            pen.rectangle((x-9, y-9, x+9, y+9), outline='#ff80db', width=4)
     u, v = worst['sensor_uv']
     pen.ellipse((u-16, v-top-16, u+16, v-top+16), outline='#ff914d', width=5)
     return panel
@@ -170,9 +209,16 @@ def report_html(report, previews):
         stream = io.BytesIO()
         panel.save(stream, 'PNG')
         encoded = base64.b64encode(stream.getvalue()).decode('ascii')
-        charts.append(f'<figure><figcaption>{html.escape(frame["name"])}　{frame["points"]} 点</figcaption>'
+        methods = [v['method'] for v in frame['vertices']]
+        legend = (f'黄点 · 双边交点 {methods.count("two_edges")}　'
+                  f'粉框 · 单边估算 {methods.count("one_edge")}　未定位 {methods.count("unresolved")}')
+        charts.append(f'<figure><figcaption>{html.escape(frame["name"])}　{frame["points"]} 点　{legend}</figcaption>'
                       f'<img alt="齿边及最大误差位置" src="data:image/png;base64,{encoded}"></figure>')
     left, right = report['columns']
+    check = report['vertex_validation']
+    summary = f"单边定位验证成功 {check['resolved']} / {check['attempts']} 次。"
+    if check['resolved']:
+        summary += f"相对双边交点的平均偏差 {check['mean_px']:.2f} px，最大偏差 {check['max_px']:.2f} px。"
     return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <title>锯齿标定误差报告</title>
 <style>body{{font:16px/1.65 "Microsoft YaHei",sans-serif;max-width:1150px;margin:4% auto;padding:0 3%;color:#162f40}}
@@ -190,6 +236,8 @@ img{{width:100%;margin-top:6px}}p{{color:#405567}}@media print{{body{{font-size:
 整边留出时，各帧同时移除同一编号的齿边，重新标定后预测移除的数据。两项结果都仅覆盖本次采样。
 绝对测量精度需用独立已知尺寸验证。</p>
 <h2>齿边识别与最大残差</h2>
+<p>{summary} 逐边移除已识别的样本，保留边号重新标定，比较估算位置与原双边交点。真实缺线区域的精度需独立验证。</p>
+<p>黄点由相邻实测斜边求交。粉框由单条实测斜边与齿峰线或齿谷线求交，虚线表示延长段。尖点仅用于检查，采样范围和误差基于原始齿边点。</p>
 <p>蓝绿线标出参与拟合的两类斜边，数字为边号，橙圈标出每帧拟合残差最大的位置。
 第一帧的 0 号上升边起点为坐标原点，X 向右，Z 指向齿峰。假设拍摄时相机和激光器固定，标定板仅平移。
 两端无采样区域属于外推。</p>{''.join(charts)}</html>"""
@@ -235,7 +283,8 @@ class LocalApp(BaseHTTPRequestHandler):
                 raise ValueError('请给每张图设置不同文件名')
             result, report, samples = calibrate(images, float(fields['pitch']),
                                                 float(fields['height']), int(fields['threshold']))
-            panels = [preview(image, samples[samples[:,0] == i], frame['fit']['max_distance_mm'])
+            panels = [preview(image, samples[samples[:,0] == i], frame['fit']['max_distance_mm'],
+                              frame['vertices'])
                       for i, (image, frame) in enumerate(zip(images, report['frames']))]
             data = {'model': result, 'report': report, 'html': report_html(report, panels)}
             self.reply(200, json.dumps(data, allow_nan=False, ensure_ascii=False).encode())

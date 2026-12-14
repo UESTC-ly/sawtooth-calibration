@@ -79,8 +79,10 @@ async function read(file) {
   }
 }
 
-function draw(bytes, points, worst) {
+function draw(bytes, points, frame) {
   const ys = points?.map(p => p.y)
+  const visible = frame?.vertices.filter(v => v.sensor_uv)
+  if (visible) ys.push(...visible.map(v => v.sensor_uv[1]))
   const top = ys ? Math.max(0, Math.floor(Math.min(...ys)) - 95) : 0
   const bottom = ys ? Math.min(832, Math.floor(Math.max(...ys)) + 96) : 832
   const panel = canvas(2560, bottom - top)
@@ -101,6 +103,29 @@ function draw(bytes, points, worst) {
     const middle = segment[Math.floor(segment.length / 2)]
     ctx.fillText(String(id), middle.x, Math.max(34, middle.y - top - 32))
   }
+  for (const vertex of visible) {
+    const [x, y] = vertex.sensor_uv
+    if (vertex.method === 'two_edges') {
+      ctx.fillStyle = '#ffdf46'
+      ctx.beginPath()
+      ctx.arc(x, y - top, 9, 0, 2*Math.PI)
+      ctx.fill()
+    } else {
+      const edge = vertex.edges[0]
+      const segment = points.filter(p => p.edge === edge)
+      const end = vertex.index === edge ? segment[0] : segment.at(-1)
+      ctx.strokeStyle = '#ff80db'
+      ctx.lineWidth = 4
+      ctx.setLineDash([5, 5])
+      ctx.beginPath()
+      ctx.moveTo(end.x, end.y - top)
+      ctx.lineTo(x, y - top)
+      ctx.stroke()
+      ctx.setLineDash([])
+      ctx.strokeRect(x - 9, y - top - 9, 18, 18)
+    }
+  }
+  const worst = frame.fit.max_distance_mm.sensor_uv
   ctx.strokeStyle = '#ff914d'
   ctx.lineWidth = 5
   ctx.beginPath()
@@ -119,7 +144,10 @@ async function preview() {
   const index = el('frame').selectedIndex
   const screen = el('screen')
   if (!files.length) return screen.replaceChildren(placeholder())
-  if (panels.length) return screen.replaceChildren(panels[index])
+  if (panels.length) {
+    el('vertices').textContent = panels[index].dataset.legend
+    return screen.replaceChildren(panels[index])
+  }
   try {
     const bytes = await read(files[index])
     if (version === revision) screen.replaceChildren(draw(bytes))
@@ -187,6 +215,19 @@ function escapeText(value) {
   return node.innerHTML
 }
 
+function legend(frame) {
+  const count = method => frame.vertices.filter(v => v.method === method).length
+  return '黄点 · 双边交点 ' + count('two_edges') + '　粉框 · 单边估算 ' +
+    count('one_edge') + '　未定位 ' + count('unresolved')
+}
+
+function vertexSummary(check) {
+  const count = '单边定位验证成功 ' + check.resolved + ' / ' + check.attempts + ' 次。'
+  if (!check.resolved) return count
+  return count + '相对双边交点的平均偏差 ' + check.mean_px.toFixed(2) +
+    ' px，最大偏差 ' + check.max_px.toFixed(2) + ' px。'
+}
+
 function reportHtml(report) {
   function row(label, stats) {
     const worst = stats.max_distance_mm
@@ -201,7 +242,7 @@ function reportHtml(report) {
   let charts = ''
   report.frames.forEach((frame, i) => {
     rows += row(frame.name + ' 拟合', frame.fit) + row(frame.name + ' 留出', frame.validation)
-    charts += '<figure>' + escapeText(frame.name) + '　' + frame.points + ' 点' +
+    charts += '<figure>' + escapeText(frame.name) + '　' + frame.points + ' 点　' + legend(frame) +
       '<img alt="齿边及最大残差" src="' + panels[i].toDataURL() + '"></figure>'
   })
   return `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
@@ -220,6 +261,8 @@ img{width:100%;margin-top:6px}p{color:#405567}@media print{body{font-size:11px}}
 <p>将实测点投影至激光平面，计算到对应有限齿边最近点的距离。ΔX 和 ΔZ 为该距离的分量。
 整边留出时，各帧同时移除同一编号的齿边，重新标定后预测移除的数据。绝对测量精度需用独立已知尺寸验证。</p>
 <h2>齿边识别与最大残差</h2>
+<p>${vertexSummary(report.vertex_validation)} 逐边移除已识别的样本，保留边号重新标定，比较估算位置与原双边交点。真实缺线区域的精度需独立验证。</p>
+<p>黄点由相邻实测斜边求交。粉框由单条实测斜边与齿峰线或齿谷线求交，虚线表示延长段。尖点仅用于检查，采样范围和误差基于原始齿边点。</p>
 <p>蓝绿线标出两类斜边，数字为边号，橙圈标出每帧拟合残差最大的位置。
 第一帧 0 号上升边起点为原点，X 向右，Z 指向齿峰。相机和激光器固定，标定板只平移。
 两端无采样区域属于外推。</p>${charts}</html>`
@@ -239,10 +282,15 @@ function download(label, name, content) {
 }
 
 function display({model, report, lines}, images) {
-  panels = report.frames.map((frame, i) => draw(images[i], lines[i], frame.fit.max_distance_mm.sensor_uv))
+  panels = report.frames.map((frame, i) => {
+    const panel = draw(images[i], lines[i], frame)
+    panel.dataset.legend = legend(frame)
+    return panel
+  })
   preview()
   const max = report.fit.max_distance_mm
   el('title').textContent = '齿边识别结果'
+  el('check').textContent = vertexSummary(report.vertex_validation)
   el('axis').textContent = '采样列跨度　' + report.columns.join(' – ')
   status((demo ? '合成示例　·　' : '') + files.length + ' 帧标定完成　·　' + report.points + ' 个采样点')
   el('metrics').replaceChildren()
