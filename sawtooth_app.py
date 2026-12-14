@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from PIL import ImageDraw, ImageFont
 import joint_calibration as joint
-from calibration_region import coverage, segment_residuals
+from calibration_region import coverage, segment_residuals, vertex_offsets
 from vertices import locate
 
 import numpy as np
@@ -92,14 +92,7 @@ def statistics(samples, errors, names):
     return result
 
 
-def calibrate(paths, pitch, height, threshold=24):
-    if not paths or len(set(paths)) != len(paths):
-        raise ValueError('请选择图像，避免重复添加同一帧')
-    if not all(np.isfinite(v) and v > 0 for v in (pitch, height)) or not 5 <= threshold <= 255:
-        raise ValueError('齿距和齿高必须是正数，灰度阈值应在 5 至 255 之间')
-    names = [path.name for path in paths]
-    samples = extract_samples(paths, threshold)
-    params = joint.fit(samples)
+def check_projection(params, samples):
     pixel = joint.evaluate(params, samples)
     if not np.all(np.isfinite(pixel)) or joint.rms(pixel) > 5:
         raise ValueError('齿边匹配不稳定，请核对亮线方向、图像阈值和齿号')
@@ -110,6 +103,58 @@ def calibrate(paths, pitch, height, threshold=24):
         raise ValueError('镜头映射在视野内发生折返，请检查齿边识别')
     if (abs(params[6])*1.28 + abs(params[7])*.416)*max(1+k1*radial+k2*radial**2) >= 1:
         raise ValueError('投影在传感器范围内可能出现奇点，请检查图像')
+    return joint.rms(pixel)
+
+
+def vertex_statistics(vertices, samples, params, pitch, height, names):
+    direct = [(frame, v) for frame, group in enumerate(vertices)
+              for v in group if v['method'] == 'two_edges']
+    points = np.asarray([[frame, v['index'], *v['sensor_uv']] for frame, v in direct])
+
+    def summarize(rows, errors):
+        if not len(rows):
+            return None
+        stats = statistics(rows, errors, names)
+        for key in ('max_distance_mm', 'max_abs_x_mm', 'max_abs_z_mm'):
+            stats[key]['index'] = stats[key].pop('edge')
+        return stats
+
+    result = dict(count=len(direct), validated=0, fit=None, validation=None)
+    if not direct:
+        return result
+    errors = vertex_offsets(params, points, pitch, height)
+    result['fit'] = summarize(points, errors)
+    held = np.full_like(errors, np.nan)
+    for index in np.unique(points[:, 1]):
+        # Remove both source edges across all frames before computing any constraints.
+        remaining = samples[~np.isin(samples[:, 1], [index-1, index])]
+        if len(np.unique(remaining[:, 0])) < len(names):
+            continue
+        try:
+            trial = joint.fit(remaining)
+            check_projection(trial, remaining)
+        except (ValueError, np.linalg.LinAlgError):
+            continue
+        select = points[:, 1] == index
+        held[select] = vertex_offsets(trial, points[select], pitch, height)
+    valid = np.isfinite(held).all(axis=1)
+    for i, (_, vertex) in enumerate(direct):
+        vertex['fit_xz_mm'] = errors[i].tolist()
+        vertex['held_xz_mm'] = held[i].tolist() if valid[i] else None
+    result['validated'] = int(valid.sum())
+    result['validation'] = summarize(points[valid], held[valid])
+    return result
+
+
+def calibrate(paths, pitch, height, threshold=24):
+    if not paths or len(set(paths)) != len(paths):
+        raise ValueError('请选择图像，避免重复添加同一帧')
+    if not all(np.isfinite(v) and v > 0 for v in (pitch, height)) or not 5 <= threshold <= 255:
+        raise ValueError('齿距和齿高必须是正数，灰度阈值应在 5 至 255 之间')
+    names = [path.name for path in paths]
+    samples = extract_samples(paths, threshold)
+    params = joint.fit(samples)
+    normal = check_projection(params, samples)
     residual = segment_residuals(params, samples, pitch, height)
     held = np.empty_like(residual)
     vertices = [locate(samples[samples[:,0] == i], params) for i in range(len(names))]
@@ -144,7 +189,8 @@ def calibrate(paths, pitch, height, threshold=24):
     region, _ = coverage(samples)
     report = dict(pitch_mm=pitch, height_mm=height, threshold=threshold, points=len(samples),
                   columns=[int(samples[:,2].min()), int(samples[:,2].max())],
-                  normal_rmse_px=joint.rms(pixel), fit=fit, vertex_validation=validation,
+                  normal_rmse_px=normal, fit=fit, vertex_validation=validation,
+                  vertex_errors=vertex_statistics(vertices, samples, params, pitch, height, names),
                   validation=statistics(samples, held, names), sensor_roi=region, frames=[])
     for frame, name in enumerate(names):
         use = samples[:,0] == frame
@@ -196,13 +242,22 @@ def report_html(report, previews):
     def row(label, stats):
         worst = stats['max_distance_mm']
         x, y = worst['sensor_uv']
+        feature = f"尖点 {worst['index']}" if 'index' in worst else f"边 {worst['edge']}"
         return (f'<tr><th>{html.escape(label)}</th><td>{stats["rmse_mm"]:.3f}</td>'
                 f'<td>{stats["p95_mm"]:.3f}</td><td><b>{worst["absolute"]:.3f}</b></td>'
                 f'<td>{stats["max_abs_x_mm"]["absolute"]:.3f}</td>'
                 f'<td>{stats["max_abs_z_mm"]["absolute"]:.3f}</td>'
-                f'<td>{html.escape(worst["frame"])} · 边 {worst["edge"]} · ({x:.0f}, {y:.2f})</td></tr>')
+                f'<td>{html.escape(worst["frame"])} · {feature} · ({x:.2f}, {y:.2f})</td></tr>')
 
-    rows = row('联合拟合', report['fit']) + row('整边留出', report['validation'])
+    rows = row('轮廓拟合', report['fit']) + row('整边留出', report['validation'])
+    vertices = report['vertex_errors']
+    joint_summary = '未找到合格双边交点，本次仅使用轮廓点。'
+    if vertices['fit']:
+        joint_summary = (f"{vertices['count']} 个双边交点参与联合标定，"
+                         f"两侧整边留出验证 {vertices['validated']} / {vertices['count']}。")
+        rows += row('尖点拟合', vertices['fit'])
+    if vertices['validation']:
+        rows += row('尖点两侧留出', vertices['validation'])
     charts = []
     for frame, panel in zip(report['frames'], previews):
         rows += row(frame['name'], frame['fit'])
@@ -229,15 +284,17 @@ img{{width:100%;margin-top:6px}}p{{color:#405567}}@media print{{body{{font-size:
 <h1>锯齿标定误差报告</h1>
 <p>对称三角齿　齿距 {report['pitch_mm']:g} mm　齿高 {report['height_mm']:g} mm　
 阈值 {report['threshold']}　{report['points']} 个采样点　X 列跨度 {left} 至 {right}</p>
-<h2>点到对应齿边的距离（mm）</h2>
+<h2>轮廓与尖点误差（mm）</h2>
+<p>{joint_summary}</p>
 <table><thead><tr><th>数据</th><th>RMSE</th><th>P95</th><th>最大距离</th><th>最大 |ΔX|</th>
-<th>最大 |ΔZ|</th><th>最大距离所在帧、边号和像素坐标</th></tr></thead><tbody>{rows}</tbody></table>
+<th>最大 |ΔZ|</th><th>最大距离所在帧、编号和像素坐标</th></tr></thead><tbody>{rows}</tbody></table>
+<p>尖点误差为双边交点到理论峰谷的 XZ 距离。尖点留出时，各帧同时移除该编号尖点两侧的整条边及其关联交点，再重新标定。逐帧行统计轮廓误差。</p>
 <p>将实测点投影至激光平面，计算到对应有限齿边最近点的距离。ΔX 和 ΔZ 为该距离的分量。
 整边留出时，各帧同时移除同一编号的齿边，重新标定后预测移除的数据。两项结果都仅覆盖本次采样。
 绝对测量精度需用独立已知尺寸验证。</p>
 <h2>齿边识别与最大残差</h2>
 <p>{summary} 逐边移除已识别的样本，保留边号重新标定，比较估算位置与原双边交点。真实缺线区域的精度需独立验证。</p>
-<p>黄点由相邻实测斜边求交。粉框由单条实测斜边与齿峰线或齿谷线求交，虚线表示延长段。尖点仅用于检查，采样范围和误差基于原始齿边点。</p>
+<p>黄点由相邻实测斜边求交并参与拟合。粉框为单边估算，仅供检查，虚线表示延长段。采样范围按实测轮廓统计。</p>
 <p>蓝绿线标出参与拟合的两类斜边，数字为边号，橙圈标出每帧拟合残差最大的位置。
 第一帧的 0 号上升边起点为坐标原点，X 向右，Z 指向齿峰。假设拍摄时相机和激光器固定，标定板仅平移。
 两端无采样区域属于外推。</p>{''.join(charts)}</html>"""

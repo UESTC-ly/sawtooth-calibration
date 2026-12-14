@@ -228,17 +228,30 @@ function vertexSummary(check) {
     ' px，最大偏差 ' + check.max_px.toFixed(2) + ' px。'
 }
 
+function jointSummary(vertices) {
+  if (!vertices.count) return '未找到合格双边交点，本次仅使用轮廓点。'
+  const summary = vertices.count + ' 个双边交点参与联合标定，尖点拟合 RMSE ' +
+    vertices.fit.rmse_mm.toFixed(3) + ' mm。两侧整边留出验证 ' +
+    vertices.validated + ' / ' + vertices.count + '。'
+  if (!vertices.validation) return summary + '留出后约束不足。'
+  return summary + '尖点最大留出偏差 ' + vertices.validation.max_distance_mm.absolute.toFixed(3) + ' mm。'
+}
+
 function reportHtml(report) {
   function row(label, stats) {
     const worst = stats.max_distance_mm
     const values = [stats.rmse_mm, stats.p95_mm, worst.absolute,
                     stats.max_abs_x_mm.absolute, stats.max_abs_z_mm.absolute]
     const position = worst.sensor_uv.map(n => n.toFixed(2)).join(', ')
+    const feature = worst.index === undefined ? '边 ' + worst.edge : '尖点 ' + worst.index
     return '<tr><th>' + escapeText(label) + '</th>' +
       values.map(n => '<td>' + n.toFixed(3) + '</td>').join('') +
-      '<td>' + escapeText(worst.frame) + ' · 边 ' + worst.edge + ' · (' + position + ')</td></tr>'
+      '<td>' + escapeText(worst.frame) + ' · ' + feature + ' · (' + position + ')</td></tr>'
   }
-  let rows = row('联合拟合', report.fit) + row('整边留出', report.validation)
+  const vertices = report.vertex_errors
+  let rows = row('轮廓拟合', report.fit) + row('整边留出', report.validation)
+  if (vertices.fit) rows += row('尖点拟合', vertices.fit)
+  if (vertices.validation) rows += row('尖点两侧留出', vertices.validation)
   let charts = ''
   report.frames.forEach((frame, i) => {
     rows += row(frame.name + ' 拟合', frame.fit) + row(frame.name + ' 留出', frame.validation)
@@ -255,14 +268,16 @@ img{width:100%;margin-top:6px}p{color:#405567}@media print{body{font-size:11px}}
 <h1>锯齿标定误差报告${demo ? '（合成示例）' : ''}</h1>
 <p>对称三角齿　齿距 ${report.pitch_mm} mm　齿高 ${report.height_mm} mm　阈值 ${report.threshold}
 　${report.points} 个采样点　X 列跨度 ${report.columns.join(' 至 ')}</p>
-<h2>点到对应齿边的距离（mm）</h2>
+<h2>轮廓与尖点误差（mm）</h2>
+<p>${jointSummary(vertices)}</p>
 <table><thead><tr><th>数据</th><th>RMSE</th><th>P95</th><th>最大距离</th><th>最大 |ΔX|</th>
-<th>最大 |ΔZ|</th><th>最大距离所在帧、边号和像素坐标</th></tr></thead><tbody>${rows}</tbody></table>
+<th>最大 |ΔZ|</th><th>最大距离所在帧、编号和像素坐标</th></tr></thead><tbody>${rows}</tbody></table>
+<p>尖点误差为双边交点到理论峰谷的 XZ 距离。尖点留出时，各帧同时移除该编号尖点两侧的整条边及其关联交点，再重新标定。逐帧行统计轮廓误差。</p>
 <p>将实测点投影至激光平面，计算到对应有限齿边最近点的距离。ΔX 和 ΔZ 为该距离的分量。
 整边留出时，各帧同时移除同一编号的齿边，重新标定后预测移除的数据。绝对测量精度需用独立已知尺寸验证。</p>
 <h2>齿边识别与最大残差</h2>
 <p>${vertexSummary(report.vertex_validation)} 逐边移除已识别的样本，保留边号重新标定，比较估算位置与原双边交点。真实缺线区域的精度需独立验证。</p>
-<p>黄点由相邻实测斜边求交。粉框由单条实测斜边与齿峰线或齿谷线求交，虚线表示延长段。尖点仅用于检查，采样范围和误差基于原始齿边点。</p>
+<p>黄点由相邻实测斜边求交并参与拟合。粉框为单边估算，仅供检查，虚线表示延长段。采样范围按实测轮廓统计。</p>
 <p>蓝绿线标出两类斜边，数字为边号，橙圈标出每帧拟合残差最大的位置。
 第一帧 0 号上升边起点为原点，X 向右，Z 指向齿峰。相机和激光器固定，标定板只平移。
 两端无采样区域属于外推。</p>${charts}</html>`
@@ -290,12 +305,12 @@ function display({model, report, lines}, images) {
   preview()
   const max = report.fit.max_distance_mm
   el('title').textContent = '齿边识别结果'
-  el('check').textContent = vertexSummary(report.vertex_validation)
+  el('check').textContent = jointSummary(report.vertex_errors)
   el('axis').textContent = '采样列跨度　' + report.columns.join(' – ')
   status((demo ? '合成示例　·　' : '') + files.length + ' 帧标定完成　·　' + report.points + ' 个采样点')
   el('metrics').replaceChildren()
-  for (const [label, value] of [['拟合 RMSE', report.fit.rmse_mm], ['最大拟合残差', max.absolute],
-                               ['最大留出误差', report.validation.max_distance_mm.absolute]]) {
+  for (const [label, value] of [['轮廓拟合 RMSE', report.fit.rmse_mm], ['轮廓最大残差', max.absolute],
+                               ['整边最大留出误差', report.validation.max_distance_mm.absolute]]) {
     const card = document.createElement('div')
     const number = document.createElement('strong')
     number.textContent = value.toFixed(3) + ' mm'

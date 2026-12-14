@@ -142,12 +142,16 @@ function squaredNorm(values, weights) {
   return sum
 }
 
-function fit(samples, frameCount) {
-  let params = initialParameters(samples, frameCount)
+function fit(points, frameCount) {
+  let params = initialParameters(points, frameCount)
+  const {rows: samples, weights: baseWeights} = jointConstraints(points, frameCount)
   for (let iteration = 0; iteration < 35; iteration++) {
     const errors = evaluate(params, samples)
     const cutoff = iteration < 4 ? 5 : 1
-    const weights = errors.map(e => Math.sqrt(Math.min(1, cutoff / Math.max(Math.abs(e), 1e-9))))
+    const weights = errors.map((e, i) => {
+      const robust = Math.min(1, cutoff / Math.max(Math.abs(e), 1e-9))
+      return Math.sqrt(baseWeights[i] * robust)
+    })
     const jacobian = []
     for (let j = 0; j < params.length; j++) {
       const shifted = params.slice()
@@ -184,8 +188,8 @@ function checkProjection(params) {
   }
 }
 
-function residual(params, point, pitch, height) {
-  const {frame, edge, u, v, r, m} = point
+function vertexOffset(params, point, pitch, height) {
+  const {frame, edge, u, v, r} = point
   const scale = 1 + params.at(-2)*r + params.at(-1)*r*r
   const denominator = (params[6]*u + params[7]*v)*scale + 1
   const x = ((params[0]*u + params[1]*v)*scale + params[2]) / denominator
@@ -193,6 +197,12 @@ function residual(params, point, pitch, height) {
   const half = pitch / 2
   const dx = (x - edge - (frame ? params[6 + 2*frame] : 0)) * half
   const dz = (z - (edge & 1) - (frame ? params[7 + 2*frame] : 0)) * height
+  return [dx, dz]
+}
+
+function residual(params, point, pitch, height) {
+  const [dx, dz] = vertexOffset(params, point, pitch, height)
+  const half = pitch / 2, m = point.m
   const fraction = (dx*half + dz*m*height) / (half*half + height*height)
   const t = Math.min(1, Math.max(0, fraction))
   return [dx - t*half, dz - t*m*height]

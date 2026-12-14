@@ -1,4 +1,4 @@
-// All fitted lines use undistorted normalized coordinates.
+// Direct intersections use raw pixels. Only display estimates use the fitted lens.
 function fitLine(points) {
   if (points.length < 2) return null
   const mx = points.reduce((sum, p) => sum + p[0], 0) / points.length
@@ -36,6 +36,63 @@ function sensorPoint(point, k1, k2) {
   return x >= 0 && x < 2560 && y >= 0 && y < 832 ? [x, y] : null
 }
 
+function measuredVertices(group) {
+  const edges = new Map()
+  for (const point of group) {
+    if (!edges.has(point.edge)) edges.set(point.edge, [])
+    edges.get(point.edge).push(point)
+  }
+  const direct = new Map()
+  for (const [index, right] of edges) {
+    const left = edges.get(index - 1)
+    if (!left || Math.min(left.length, right.length) < 16) continue
+    const windows = [left.slice(-Math.min(64, Math.floor(left.length / 2))),
+                     right.slice(0, Math.min(64, Math.floor(right.length / 2)))]
+    const fits = windows.map(points => fitLine(points.map(p => [p.x, p.y])))
+    const uv = intersectLines(...fits)
+    if (!uv || uv[0] < 0 || uv[0] >= 2560 || uv[1] < 0 || uv[1] >= 832) continue
+    if (uv[0] < left.at(-1).x || uv[0] > right[0].x) continue
+    const weights = []
+    for (const [side, points] of windows.entries()) {
+      const [slope, intercept] = fits[side]
+      const start = points[0], end = points.at(-1)
+      const endpoint = side === 0 ? end : start
+      const distance = Math.hypot(uv[0] - endpoint.x, uv[1] - endpoint.y)
+      const length = Math.hypot(end.x - start.x, end.y - start.y)
+      const sum2 = points.reduce((sum, p) => sum + (p.y - slope*p.x - intercept)**2, 0)
+      const scatter = Math.sqrt(sum2 / points.length) / Math.hypot(1, slope)
+      if (distance > length / 2 || scatter > 1) break
+      const mean = points.reduce((sum, p) => sum + p.x, 0) / points.length
+      const spread = points.reduce((sum, p) => sum + (p.x - mean)**2, 0)
+      const leverage = 1 / points.length + (uv[0] - mean)**2 / spread
+      weights.push(0.5 / leverage)
+    }
+    if (weights.length === 2) direct.set(index, {uv, weights, windows})
+  }
+  return direct
+}
+
+function jointConstraints(samples, frameCount) {
+  const rows = samples.slice()
+  const positions = new Map(samples.map((point, i) => [point, i]))
+  const weights = new Array(samples.length).fill(1)
+  for (let frame = 0; frame < frameCount; frame++) {
+    const group = samples.filter(point => point.frame === frame)
+    for (const {uv, windows, weights: sideWeights} of measuredVertices(group).values()) {
+      const u = (uv[0] - 1280) / 1000, v = (uv[1] - 416) / 1000
+      // The two incident normals constrain both coordinates at the same pixel.
+      for (const [side, points] of windows.entries()) {
+        const weight = sideWeights[side]
+        for (const point of points) weights[positions.get(point)] -= weight / points.length
+        const {m, c} = points[0]
+        rows.push({frame, m, c, u, v, r: u*u + v*v})
+        weights.push(weight)
+      }
+    }
+  }
+  return {rows, weights}
+}
+
 function locateVertices(group, params) {
   const k1 = params.at(-2), k2 = params.at(-1)
   const lines = new Map(), ends = new Map()
@@ -58,16 +115,13 @@ function locateVertices(group, params) {
     })
   }
 
-  const direct = new Map()
+  const direct = measuredVertices(group)
   const rows = [[], []]
-  for (const id of ids) {
-    if (!lines.has(id - 1)) continue
-    const point = intersectLines(lines.get(id - 1), lines.get(id))
-    const uv = sensorPoint(point, k1, k2)
-    if (supported(uv, id, [id - 1, id])) {
-      rows[id & 1].push(point)
-      direct.set(id, uv)
-    }
+  for (const [id, {uv}] of direct) {
+    const u = (uv[0] - 1280) / 1000, v = (uv[1] - 416) / 1000
+    const r = u*u + v*v
+    const scale = 1 + k1*r + k2*r*r
+    rows[id & 1].push([u * scale, v * scale])
   }
   // Never use an estimated vertex to support another estimate.
   const baselines = rows.map(row => row.length >= 3 ? fitLine(row) : null)
@@ -77,8 +131,11 @@ function locateVertices(group, params) {
     const kind = index & 1 ? 'peak' : 'valley'
     const vertex = {index, kind, edges, method: 'unresolved', sensor_uv: null}
     if (direct.has(index)) {
+      const {uv, weights, windows} = direct.get(index)
       vertex.method = 'two_edges'
-      vertex.sensor_uv = direct.get(index)
+      vertex.sensor_uv = uv
+      vertex.side_weights = weights
+      vertex.window_sizes = windows.map(points => points.length)
     } else if (edges.length === 1) {
       const point = intersectLines(lines.get(edges[0]), baselines[index & 1])
       const uv = sensorPoint(point, k1, k2)

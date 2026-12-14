@@ -80,8 +80,8 @@ def grid_image(region, grid, kind):
     }}
 
 
-def segment_residuals(params, samples, pitch, height):
-    """World displacement from the nearest point on the assigned tooth segment."""
+def vertex_offsets(params, samples, pitch, height):
+    """XZ displacement from the indexed vertex, i.e. the start of edge i."""
     matrix = np.append(params[:8], 1).reshape(3, 3)
     matrix[0] *= pitch / 2
     matrix[1] *= height
@@ -93,8 +93,14 @@ def segment_residuals(params, samples, pitch, height):
     world = projected[:, :2]/projected[:, 2:]
     shifts = np.vstack(([0, 0], params[8:-4].reshape(-1, 2)))
     start = (np.column_stack((edge, edge % 2)) + shifts[frame.astype(int)]) * [pitch/2, height]
+    return world - start
+
+
+def segment_residuals(params, samples, pitch, height):
+    """World displacement from the nearest point on the assigned tooth segment."""
+    edge = samples[:, 1]
     direction = np.column_stack((np.full(len(edge), pitch/2), (1-2*(edge % 2))*height))
-    delta = world - start
+    delta = vertex_offsets(params, samples, pitch, height)
     fraction = np.sum(delta*direction, axis=1)/np.sum(direction**2, axis=1)
     return delta - np.clip(fraction, 0, 1)[:, None]*direction
 

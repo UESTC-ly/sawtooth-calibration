@@ -49,7 +49,8 @@ hr{border:0;border-top:1px solid #e0e7ec;margin:22px 0}
 <p id="status" role="status">固定相机与激光器，平移标定板。齿峰朝上，激光轮廓沿水平方向展开。</p>
 <div id="results" hidden>
 <p id="vertices"></p>
-<p>粉框由可见斜边与齿峰线或齿谷线求交。尖点只用于检查，覆盖范围与误差按实测齿边点计算。</p>
+<p id="check"></p>
+<p>黄点参与拟合。粉框为单边估算，仅供检查。采样范围按实测轮廓统计。</p>
 <div id="metrics" class="metrics"></div>
 <p id="position"></p>
 <p>橙圈表示当前帧拟合残差最大的点。请核对齿边编号，漏掉单条斜边时编号应跳过一位。整齿缺失时请补拍。</p>
@@ -153,9 +154,15 @@ function display(data){
   overlays=Array.from(new DOMParser().parseFromString(data.html,'text/html').images)
   preview()
   const r=data.report, max=r.fit.max_distance_mm
+  const vertices=r.vertex_errors
+  el('check').textContent=vertices.count
+    ? vertices.count+' 个双边交点参与联合标定，尖点拟合 RMSE '+vertices.fit.rmse_mm.toFixed(3)+
+      ' mm。两侧整边留出验证 '+vertices.validated+' / '+vertices.count+'。'
+    : '未找到合格双边交点，本次仅使用轮廓点。'
+  if(vertices.validation)el('check').textContent+='尖点最大留出偏差 '+vertices.validation.max_distance_mm.absolute.toFixed(3)+' mm。'
   el('status').textContent='已完成 '+files.length+' 帧联合标定　·　'+r.points+' 个采样点　·　X 列跨度 '+r.columns.join(' 至 ')
   el('metrics').replaceChildren()
-  for(const [name,value] of [['拟合 RMSE',r.fit.rmse_mm],['最大拟合残差',max.absolute],['最大留出误差',r.validation.max_distance_mm.absolute]]){
+  for(const [name,value] of [['轮廓拟合 RMSE',r.fit.rmse_mm],['轮廓最大残差',max.absolute],['整边最大留出误差',r.validation.max_distance_mm.absolute]]){
     const card=document.createElement('div'), number=document.createElement('strong')
     number.textContent=value.toFixed(3)+' mm'
     card.append(name,number)

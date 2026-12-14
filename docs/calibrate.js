@@ -109,6 +109,59 @@ function model(params, grids, report) {
   }}
 }
 
+function checkedNormal(params, samples) {
+  const normal = Math.sqrt(squaredNorm(evaluate(params, samples)) / samples.length)
+  if (!(normal <= 5)) throw Error('齿边匹配不稳定，请核对图像、阈值和齿号。')
+  checkProjection(params)
+  return normal
+}
+
+function vertexStatistics(references, samples, params, pitch, height, names) {
+  const points = references.flatMap((group, frame) => group.map(vertex => {
+    const [x, y] = vertex.sensor_uv
+    const u = (x - 1280) / 1000, v = (y - 416) / 1000
+    const point = {frame, edge: vertex.index, x, y, u, v, r: u*u + v*v, vertex}
+    point.error = vertexOffset(params, point, pitch, height)
+    vertex.fit_xz_mm = point.error
+    vertex.held_xz_mm = null
+    return point
+  }))
+  function summarize(group, field) {
+    if (!group.length) return null
+    const stats = statistics(group, field, names)
+    for (const key of ['max_distance_mm', 'max_abs_x_mm', 'max_abs_z_mm']) {
+      stats[key].index = stats[key].edge
+      delete stats[key].edge
+    }
+    return stats
+  }
+  const ids = [...new Set(points.map(p => p.edge))]
+  for (const [step, id] of ids.entries()) {
+    postMessage({progress: '正在留出尖点两侧整边　' + (step + 1) + ' / ' + ids.length})
+    const remaining = samples.filter(p => p.edge !== id && p.edge !== id - 1)
+    if (new Set(remaining.map(p => p.frame)).size < names.length) continue
+    let trial
+    try {
+      trial = fit(remaining, names.length)
+      checkedNormal(trial, remaining)
+    } catch (error) {
+      // A reduced data set may lack enough constraints for a valid projection.
+      if (error.constructor !== Error) throw error
+      continue
+    }
+    for (const point of points) {
+      if (point.edge !== id) continue
+      const offset = vertexOffset(trial, point, pitch, height)
+      if (!offset.every(Number.isFinite)) continue
+      point.held = offset
+      point.vertex.held_xz_mm = offset
+    }
+  }
+  const valid = points.filter(p => p.held)
+  return {count: points.length, validated: valid.length,
+          fit: summarize(points, 'error'), validation: summarize(valid, 'held')}
+}
+
 function calibrate({images, names, pitch, height, threshold}) {
   if (![pitch, height].every(v => Number.isFinite(v) && v > 0) ||
       !Number.isInteger(threshold) || threshold < 5 || threshold > 255)
@@ -116,9 +169,7 @@ function calibrate({images, names, pitch, height, threshold}) {
   const groups = images.map((image, i) => detect(image, threshold, i, names[i]))
   const samples = groups.flat()
   const params = fit(samples, names.length)
-  const normal = Math.sqrt(squaredNorm(evaluate(params, samples)) / samples.length)
-  if (!(normal <= 5)) throw Error('齿边匹配不稳定，请核对图像、阈值和齿号。')
-  checkProjection(params)
+  const normal = checkedNormal(params, samples)
   for (const point of samples) point.error = residual(params, point, pitch, height)
   const vertices = groups.map(group => locateVertices(group, params))
   const references = vertices.map(frame => frame.filter(v => v.method === 'two_edges'))
@@ -161,6 +212,7 @@ function calibrate({images, names, pitch, height, threshold}) {
   const report = {
     pitch_mm: pitch, height_mm: height, threshold, columns, normal_rmse_px: normal,
     ...summarize(samples), sensor_roi: region, vertex_validation: vertexValidation,
+    vertex_errors: vertexStatistics(references, samples, params, pitch, height, names),
     frames: groups.map((group, i) => ({
       name: names[i], ...summarize(group), vertices: vertices[i]
     }))

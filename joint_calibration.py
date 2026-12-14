@@ -1,5 +1,6 @@
 import numpy as np
 from calibration_region import calibrated_region
+from vertices import joint_constraints
 
 
 def make_model(width, height, lens_center, focal_length, homography):
@@ -56,11 +57,13 @@ def fit(samples, count=None):
     params[:8], _, rank, _ = np.linalg.lstsq(rows, intercept, rcond=None)
     if rank < 8:
         raise ValueError('首帧齿边约束不足')
+    samples, base_weights = joint_constraints(samples)
     if count is None:
         count = len(params)-2
     for iteration in range(35):
         error = evaluate(params, samples)
-        weights = np.sqrt(np.minimum(1, (5 if iteration < 4 else 1)/np.maximum(abs(error), 1e-9)))
+        robust = np.minimum(1, (5 if iteration < 4 else 1)/np.maximum(abs(error), 1e-9))
+        weights = np.sqrt(base_weights * robust)
         jac = np.column_stack([(evaluate(params + step, samples) - error)/1e-6
                                for step in np.eye(len(params))[:count]*1e-6])
         update, _, rank, _ = np.linalg.lstsq(jac*weights[:, None], -error*weights, rcond=None)
