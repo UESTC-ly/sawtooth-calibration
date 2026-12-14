@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>锯齿联合标定</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f1f4f7;color:#122d43;font:15px/1.6 "Microsoft YaHei",sans-serif}
+header{background:#102b41;color:white;padding:19px 5%;display:flex;align-items:center;justify-content:space-between}
+h1,h2,p{margin:0}h1{font-size:22px}h2{font-size:18px;margin-bottom:15px}header span{color:#94e3d8;font-size:14px}
+main{display:grid;grid-template-columns:310px minmax(0,1fr);gap:22px;max-width:1500px;margin:28px auto;padding:0 4%}
+section,form{background:white;border:1px solid #dae1e6;border-radius:14px;padding:23px;align-self:start}
+label{display:block;margin:16px 0 5px;font-weight:600}
+button,input,select,a{font:inherit;border-radius:7px;padding:10px 13px;border:1px solid #cbd6dd;background:white;color:inherit}
+input,select,button{width:100%}select{max-width:100%}button,a{cursor:pointer;font-weight:600}
+button:disabled{opacity:.5;cursor:default}button:not(:disabled):hover,a:hover{filter:brightness(.92)}
+#start,a.primary{background:#00776e;color:white;border-color:#00776e}#start{margin-top:22px}
+#pick{border:1px dashed #438980;color:#00766c;background:#f0faf8;padding:17px}
+p,small{font-size:14px;color:#536b7b}p{margin:10px 0}small{display:block}
+#list{max-height:155px;overflow:auto;margin:12px 0}
+.item{display:flex;align-items:center;gap:8px;margin:3px 0}.item span{flex:1;overflow-wrap:anywhere}
+.item button{padding:1px;width:32px;border:none;color:#6c7682;font-size:20px}
+#screen{margin:16px 0;background:#0c1b29;min-height:244px;display:grid;place-items:center;border-radius:9px;overflow:hidden}
+#screen img,#screen canvas{width:100%;display:block}#screen span{color:#b9ccd8}
+#status{color:#00766c;overflow-wrap:anywhere}#status.error{color:#aa360e}
+.metrics{display:flex;flex-wrap:wrap;gap:18px;justify-content:space-between;margin:22px 0}
+strong{display:block;font-size:25px;font-variant-numeric:tabular-nums}a{display:inline-block;text-decoration:none;margin:6px 5px 0 0}
+hr{border:0;border-top:1px solid #e0e7ec;margin:22px 0}
+@media(max-width:850px){main{grid-template-columns:1fr}header span{display:none}}
+</style>
+<header><h1>锯齿联合标定</h1><span>Ranger3　/　2560 × 832　·　本机处理</span></header>
+<main>
+<form id="form">
+<h2>标定图像</h2>
+<input hidden id="files" type="file" multiple accept=".dat,.png,.bmp,.jpg,.jpeg,.tif,.tiff">
+<button type="button" id="pick">＋　选择或拖入图像</button>
+<p>支持单帧 8 位 DAT 和灰度图，可多选。首帧确定坐标原点。</p>
+<div id="list"></div>
+<hr>
+<h2>对称三角齿</h2>
+<label for="pitch">相邻峰间距（mm）</label><input id="pitch" type="number" required min="0.000001" step="any" value="200">
+<label for="height">峰谷高度（mm）</label><input id="height" type="number" required min="0.000001" step="any" value="200">
+<label for="threshold">最低灰度</label><input id="threshold" type="number" required min="5" max="255" value="24">
+<button id="start" disabled>开始标定</button>
+</form>
+<section>
+<h2>图像与结果</h2>
+<select id="frame" aria-label="预览图像" hidden></select>
+<div id="screen"><span>导入图像后在这里查看激光轮廓</span></div>
+<p id="status" role="status">固定相机与激光器，平移标定板。齿峰朝上，激光轮廓沿水平方向展开。</p>
+<div id="results" hidden>
+<div id="metrics" class="metrics"></div>
+<p id="position"></p>
+<p>橙圈表示当前帧拟合残差最大的点。请核对齿边编号，漏掉单条斜边时编号应跳过一位。整齿缺失时请补拍。</p>
+<hr>
+<h2>导出文件</h2>
+<div id="downloads"></div>
+<p>误差按点到齿边的最短距离统计。整边留出验证会移除各帧同一编号的边，再预测其位置。视野外推区域需另外验证。</p>
+</div>
+</section>
+</main>
+<script>
+const el=id=>document.getElementById(id)
+let files=[], result=null, overlays=[], urls=[], revision=0, busy=false
+const fields=['pitch','height','threshold']
+function clearResult(){
+  revision++
+  result=null
+  overlays=[]
+  urls.forEach(url=>URL.revokeObjectURL(url))
+  urls=[]
+  el('results').hidden=true
+  el('start').disabled=!files.length||busy
+  el('status').className=''
+  el('status').textContent=files.length?'请确认尺寸和图像后开始标定。':'请选择标定图像。'
+  preview()
+}
+function refresh(){
+  el('list').replaceChildren()
+  el('frame').replaceChildren()
+  files.forEach((file,i)=>{
+    const row=document.createElement('div'), label=document.createElement('span'), remove=document.createElement('button')
+    row.className='item'
+    label.textContent=file.name
+    remove.textContent='×'
+    remove.type='button'
+    remove.disabled=busy
+    remove.setAttribute('aria-label','移除 '+file.name)
+    remove.onclick=()=>{ files.splice(i,1);refresh() }
+    row.append(label,remove)
+    el('list').append(row)
+    el('frame').add(new Option(file.name,i))
+  })
+  el('frame').hidden=!files.length
+  clearResult()
+}
+function add(items){
+  if(busy)return
+  for(const file of items)if(!files.some(f=>f.name===file.name))files.push(file)
+  refresh()
+}
+async function preview(){
+  const screen=el('screen'),i=el('frame').selectedIndex,file=files[i],version=++revision
+  if(!file){screen.innerHTML='<span>导入图像后在这里查看激光轮廓</span>';return}
+  if(result){screen.replaceChildren(overlays[i]);return}
+  try{
+    if(!file.name.toLowerCase().endsWith('.dat')){
+      const image=new Image()
+      image.src=URL.createObjectURL(file)
+      image.onload=image.onerror=()=>URL.revokeObjectURL(image.src)
+      image.alt='原图预览不可用，请开始标定查看提取结果'
+      screen.replaceChildren(image)
+      return
+    }
+    if(file.size!==2560*832)throw Error('DAT 尺寸不匹配，需要 2560 × 832 单帧 8 位数据。')
+    const bytes=new Uint8Array(await file.arrayBuffer())
+    if(version!==revision)return
+    const canvas=document.createElement('canvas')
+    canvas.width=2560
+    canvas.height=832
+    const ctx=canvas.getContext('2d'), pixels=ctx.createImageData(2560,832)
+    for(let j=0;j<bytes.length;j++){
+      pixels.data[4*j]=pixels.data[4*j+1]=pixels.data[4*j+2]=bytes[j]
+      pixels.data[4*j+3]=255
+    }
+    ctx.putImageData(pixels,0,0)
+    screen.replaceChildren(canvas)
+  }catch(error){screen.innerHTML='<span>无法预览图像</span>'; showError(error)}
+}
+function showError(error){
+  el('status').className='error'
+  el('status').textContent=error.message
+}
+function download(label,name,value){
+  const link=document.createElement('a')
+  link.download=name
+  link.textContent=label
+  const html=typeof value==='string'
+  link.href=URL.createObjectURL(new Blob([html?value:JSON.stringify(value,null,2)],{type:html?'text/html':'application/json'}))
+  urls.push(link.href)
+  if(name==='Calibration.json')link.className='primary'
+  el('downloads').append(link)
+}
+function display(data){
+  result=data
+  overlays=Array.from(new DOMParser().parseFromString(data.html,'text/html').images)
+  preview()
+  const r=data.report, max=r.fit.max_distance_mm
+  el('status').textContent='已完成 '+files.length+' 帧联合标定　·　'+r.points+' 个采样点　·　X 列跨度 '+r.columns.join(' 至 ')
+  el('metrics').replaceChildren()
+  for(const [name,value] of [['拟合 RMSE',r.fit.rmse_mm],['最大拟合残差',max.absolute],['最大留出误差',r.validation.max_distance_mm.absolute]]){
+    const card=document.createElement('div'), number=document.createElement('strong')
+    number.textContent=value.toFixed(3)+' mm'
+    card.append(name,number)
+    el('metrics').append(card)
+  }
+  el('position').textContent='最大拟合残差位于 '+max.frame+'，边号 '+max.edge+'，像素位置 ('+max.sensor_uv.map(v=>v.toFixed(2)).join(', ')+')。'
+  el('downloads').replaceChildren()
+  download('标定文件','Calibration.json',data.model)
+  download('误差报告','report.html',data.html)
+  download('误差数据','errors.json',data.report)
+  el('results').hidden=false
+}
+el('frame').onchange=preview
+el('pick').onclick=()=>el('files').click()
+el('files').onchange=e=>{add(e.target.files);e.target.value=''}
+document.ondragover=e=>e.preventDefault()
+document.ondrop=e=>{e.preventDefault();add(e.dataTransfer.files)}
+for(const id of fields)el(id).oninput=clearResult
+el('form').onsubmit=async event=>{
+  event.preventDefault()
+  if(busy||!files.length)return
+  busy=true
+  clearResult()
+  const body=new FormData()
+  files.forEach(f=>body.append('frames',f))
+  fields.forEach(id=>body.append(id,el(id).value))
+  for(const control of el('form').elements)control.disabled=true
+  el('status').textContent='正在拟合并逐条留出齿边验证…'
+  try{
+    const response=await fetch('/calibrate',{method:'POST',body})
+    const data=await response.json()
+    if(!response.ok)throw Error(data.error)
+    display(data)
+  }catch(error){showError(error)}
+  finally{
+    busy=false
+    for(const control of el('form').elements)control.disabled=false
+  }
+}
+</script></html>

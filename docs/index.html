@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'none'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>锯齿联合标定 · Sawtooth Calibration</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+  <script defer src="app.js"></script>
+</head>
+<body>
+<header>
+  <div><span class="mark" aria-hidden="true">⋀⋀</span><h1>锯齿联合标定</h1></div>
+  <a href="https://github.com/UESTC-ly/sawtooth-calibration">GitHub 源码 ↗</a>
+</header>
+<main>
+  <form id="form">
+    <h2>标定图像</h2>
+    <input hidden id="files" type="file" multiple accept=".dat,.png,.bmp,.jpg,.jpeg">
+    <button type="button" id="pick">＋　选择或拖入图像</button>
+    <p>2560 × 832 像素，8 位单帧 DAT、PNG、BMP 或 JPEG。可多选，首帧确定原点。</p>
+    <div id="list"></div>
+    <hr>
+    <h2>对称三角齿</h2>
+    <label for="pitch">相邻齿峰间距 <small>mm</small></label>
+    <input id="pitch" type="number" required min="0.000001" step="any" value="200">
+    <label for="height">峰谷高度 <small>mm</small></label>
+    <input id="height" type="number" required min="0.000001" step="any" value="200">
+    <label for="threshold">最低灰度 <small>5 – 255</small></label>
+    <input id="threshold" type="number" required min="5" max="255" value="24">
+    <button id="start" disabled>开始标定</button>
+    <p class="local">图像仅在当前浏览器内处理</p>
+  </form>
+  <section>
+    <div class="heading">
+      <h2 id="title">激光轮廓</h2>
+      <select id="frame" aria-label="预览图像" hidden></select>
+    </div>
+    <div id="screen"></div>
+    <div class="caption">
+      <span id="axis">传感器列号　0 – 2559</span>
+      <button type="button" id="demo">试用合成示例 ↗</button>
+    </div>
+    <p id="status" role="status"></p>
+    <div id="guide">
+      <hr>
+      <h2>拍摄与标定</h2>
+      <p>固定相机与激光器，保持齿峰朝上，沿水平方向拍到至少三条上升边和三条下降边。多帧拍摄时只平移标定板。</p>
+      <p>齿峰位于相邻齿谷正中。输入实际齿距和齿高，若轮廓较暗，可适当降低最低灰度。</p>
+      <p>需要覆盖视野边缘时，请补拍边缘齿形。程序会记录实际采样范围。</p>
+    </div>
+    <div id="results" hidden>
+      <div id="metrics"></div>
+      <p id="position"></p>
+      <p>橙圈标出当前帧最大拟合残差。请核对边号，漏单边应跳号，整齿缺失请补拍。</p>
+      <hr>
+      <h2>导出文件</h2>
+      <div id="downloads"></div>
+      <p>误差按点到有限齿边的距离统计。整边留出时，各帧同时移除同号边再拟合。绝对精度及采样范围外的区域需独立验证。</p>
+    </div>
+  </section>
+</main>
+</body>
+</html>

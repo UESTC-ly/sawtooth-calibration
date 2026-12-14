@@ -1,0 +1,12 @@
+__pycache__/
+.venv/
+*.dat
+*.bmp
+*.png
+*.jpg
+*.jpeg
+*.tif
+*.tiff
+Calibration.json
+report.html
+errors.json
