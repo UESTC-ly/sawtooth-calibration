@@ -1,6 +1,28 @@
 importScripts('fit.js')
 importScripts('vertices.js')
 
+function coverageSummary(samples) {
+  const xs = samples.map(p => p.x)
+  const ys = samples.map(p => p.y)
+  const region = coverage(samples).region
+  const left = Math.min(...xs), right = Math.max(...xs)
+  const top = Math.floor(Math.min(...ys)), bottom = Math.floor(Math.max(...ys))
+  return {
+    sensor_size: [2560, 832],
+    measured_column_span: [left, right],
+    measured_row_span: [top, bottom],
+    measured_bbox: [left, top, right - left + 1, bottom - top + 1],
+    extrapolated: {
+      left_columns: left ? [0, left - 1] : null,
+      right_columns: right < 2559 ? [right + 1, 2559] : null
+    },
+    mathematical_sensor_roi: [0, 0, 2560, 832],
+    measured_hull_uv: region.hull_uv,
+    point_count_grid: region.counts,
+    model_domain: 'full_sensor_after_projection_checks'
+  }
+}
+
 function statistics(points, field, names) {
   const distances = []
   let sum = 0, sum2 = 0
@@ -211,7 +233,8 @@ function calibrate({images, names, pitch, height, threshold}) {
   })
   const report = {
     pitch_mm: pitch, height_mm: height, threshold, columns, normal_rmse_px: normal,
-    ...summarize(samples), sensor_roi: region, vertex_validation: vertexValidation,
+    ...summarize(samples), sensor_roi: region, coverage: coverageSummary(samples),
+    vertex_validation: vertexValidation,
     vertex_errors: vertexStatistics(references, samples, params, pitch, height, names),
     frames: groups.map((group, i) => ({
       name: names[i], ...summarize(group), vertices: vertices[i]

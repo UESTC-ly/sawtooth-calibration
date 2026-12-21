@@ -19,6 +19,46 @@ function splitEdges(points, edges) {
   }
 }
 
+function mergeFragments(edges) {
+  const merged = []
+  for (const edge of edges) {
+    const previous = merged.at(-1)
+    if (previous) {
+      const gap = edge.start - previous.end - 1
+      if (gap >= 0 && gap <= 256) {
+        const fit = points => {
+          let mx = 0, my = 0
+          for (const point of points) {
+            mx += point.x
+            my += point.y
+          }
+          mx /= points.length
+          my /= points.length
+          let xx = 0, xy = 0
+          for (const point of points) {
+            xx += (point.x - mx) ** 2
+            xy += (point.x - mx) * (point.y - my)
+          }
+          const slope = xy / xx
+          return [slope, my - slope * mx]
+        }
+        const [firstSlope, firstIntercept] = fit(previous.points)
+        const [secondSlope] = fit(edge.points)
+        const predicted = firstSlope * edge.start + firstIntercept
+        if (Math.sign(firstSlope) === Math.sign(secondSlope) &&
+            Math.abs(firstSlope - secondSlope) <= 0.08 &&
+            Math.abs(predicted - edge.points[0].y) <= Math.max(5, 0.02 * gap)) {
+          previous.points.push(...edge.points)
+          previous.end = edge.end
+          continue
+        }
+      }
+    }
+    merged.push(edge)
+  }
+  return merged
+}
+
 function detect(pixels, threshold, frame, name) {
   const edges = []
   let run = []
@@ -48,25 +88,23 @@ function detect(pixels, threshold, frame, name) {
     run.push({x, y})
   }
   if (run.length >= 28) splitEdges(run, edges)
-  const rising = edges.filter(edge => edge.rising).length
-  if (Math.min(rising, edges.length - rising) < 3)
-    throw Error(name + ' 需要至少三条上升边和三条下降边，请检查灰度阈值。')
+  const fragments = mergeFragments(edges)
+  if (fragments.length < 2)
+    throw Error(name + ' 至少需要两条可见斜边，请检查图像和灰度阈值。')
 
-  let origin
-  edges[0].id = 0
-  for (let i = 1; i < edges.length; i++) {
-    const prev = edges[i - 1], current = edges[i]
+  // A visible valley is optional. The first edge direction fixes its parity.
+  fragments[0].id = fragments[0].rising ? 0 : 1
+  for (let i = 1; i < fragments.length; i++) {
+    const prev = fragments[i - 1], current = fragments[i]
     current.id = prev.id + (prev.rising === current.rising ? 2 : 1)
-    if (current.rising && !prev.rising && current.start - prev.end < 8)
-      origin ??= current.id
   }
-  if (origin === undefined) throw Error(name + ' 缺少可定位的齿谷。')
   const samples = []
-  for (const {points, start, end, id} of edges) {
-    const edge = id - origin
+  for (const {points, start, end, id} of fragments) {
+    const edge = id
     const m = 1 - 2 * (edge & 1)
+    const margin = Math.max(6, Math.ceil((end - start + 1) * 0.1))
     for (const {x, y} of points) {
-      if (x < start + 6 || x > end - 6) continue
+      if (x < start + margin || x > end - margin) continue
       const u = (x - 1280) / 1000, v = (y - 416) / 1000
       samples.push({frame, edge, x, y, u, v, m, r: u*u + v*v, c: (edge & 1) - m*edge})
     }

@@ -237,6 +237,18 @@ function jointSummary(vertices) {
   return summary + '尖点最大留出偏差 ' + vertices.validation.max_distance_mm.absolute.toFixed(3) + ' mm。'
 }
 
+function coverageText(coverage) {
+  const [left, right] = coverage.measured_column_span
+  const outside = []
+  if (coverage.extrapolated.left_columns)
+    outside.push('左侧 ' + (left) + ' 列')
+  if (coverage.extrapolated.right_columns)
+    outside.push('右侧 ' + (2559 - right) + ' 列')
+  return '实测列范围 ' + left + '–' + right + '。' +
+    (outside.length ? '外推区域为' + outside.join('、') + '。' : 'X 方向已覆盖全宽。') +
+    '数学映射范围为 0–2559 列，通过模型检查不代表外推区域已验证。'
+}
+
 function reportHtml(report) {
   function row(label, stats) {
     const worst = stats.max_distance_mm
@@ -270,6 +282,7 @@ img{width:100%;margin-top:6px}p{color:#405567}@media print{body{font-size:11px}}
 　${report.points} 个采样点　X 列跨度 ${report.columns.join(' 至 ')}</p>
 <h2>轮廓与尖点误差（mm）</h2>
 <p>${jointSummary(vertices)}</p>
+<p>${coverageText(report.coverage)}</p>
 <table><thead><tr><th>数据</th><th>RMSE</th><th>P95</th><th>最大距离</th><th>最大 |ΔX|</th>
 <th>最大 |ΔZ|</th><th>最大距离所在帧、编号和像素坐标</th></tr></thead><tbody>${rows}</tbody></table>
 <p>尖点误差为双边交点到理论峰谷的 XZ 距离。尖点留出时，各帧同时移除该编号尖点两侧的整条边及其关联交点，再重新标定。逐帧行统计轮廓误差。</p>
@@ -306,6 +319,7 @@ function display({model, report, lines}, images) {
   const max = report.fit.max_distance_mm
   el('title').textContent = '齿边识别结果'
   el('check').textContent = jointSummary(report.vertex_errors)
+  el('coverage').textContent = coverageText(report.coverage)
   el('axis').textContent = '采样列跨度　' + report.columns.join(' – ')
   status((demo ? '合成示例　·　' : '') + files.length + ' 帧标定完成　·　' + report.points + ' 个采样点')
   el('metrics').replaceChildren()

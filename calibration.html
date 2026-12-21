@@ -50,6 +50,7 @@ hr{border:0;border-top:1px solid #e0e7ec;margin:22px 0}
 <div id="results" hidden>
 <p id="vertices"></p>
 <p id="check"></p>
+<p id="coverage"></p>
 <p>黄点参与拟合。粉框为单边估算，仅供检查。采样范围按实测轮廓统计。</p>
 <div id="metrics" class="metrics"></div>
 <p id="position"></p>
@@ -57,7 +58,7 @@ hr{border:0;border-top:1px solid #e0e7ec;margin:22px 0}
 <hr>
 <h2>导出文件</h2>
 <div id="downloads"></div>
-<p>误差按点到齿边的最短距离统计。整边留出验证会移除各帧同一编号的边，再预测其位置。视野外推区域需另外验证。</p>
+<p>误差按点到齿边的最短距离统计。报告会区分实测覆盖、数学可用和缺线外推区域。</p>
 </div>
 </section>
 </main>
@@ -160,6 +161,13 @@ function display(data){
       ' mm。两侧整边留出验证 '+vertices.validated+' / '+vertices.count+'。'
     : '未找到合格双边交点，本次仅使用轮廓点。'
   if(vertices.validation)el('check').textContent+='尖点最大留出偏差 '+vertices.validation.max_distance_mm.absolute.toFixed(3)+' mm。'
+  const [left,right]=r.coverage.measured_column_span
+  const outer=[]
+  if(r.coverage.extrapolated.left_columns)outer.push('左侧 '+left+' 列')
+  if(r.coverage.extrapolated.right_columns)outer.push('右侧 '+(2559-right)+' 列')
+  el('coverage').textContent='实测列范围 '+left+'–'+right+'。'+
+    (outer.length?'外推区域为'+outer.join('、')+'。':'X 方向已覆盖全宽。')+
+    '数学映射范围为 0–2559 列，通过模型检查不代表外推区域已验证。'
   el('status').textContent='已完成 '+files.length+' 帧联合标定　·　'+r.points+' 个采样点　·　X 列跨度 '+r.columns.join(' 至 ')
   el('metrics').replaceChildren()
   for(const [name,value] of [['轮廓拟合 RMSE',r.fit.rmse_mm],['轮廓最大残差',max.absolute],['整边最大留出误差',r.validation.max_distance_mm.absolute]]){

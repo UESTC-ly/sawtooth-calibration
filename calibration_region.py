@@ -42,6 +42,31 @@ def coverage(samples):
     return region, indices
 
 
+def region_summary(samples, params=None):
+    """Report measured, extrapolated, and mathematical sensor domains."""
+    region, _ = coverage(samples)
+    columns = [int(samples[:, 2].min()), int(samples[:, 2].max())]
+    rows = [int(samples[:, 3].min()), int(samples[:, 3].max())]
+    measured = [columns[0], rows[0], columns[1] - columns[0] + 1, rows[1] - rows[0] + 1]
+    extrapolated = {
+        'left_columns': [0, columns[0] - 1] if columns[0] else None,
+        'right_columns': [columns[1] + 1, 2559] if columns[1] < 2559 else None,
+    }
+    result = {
+        'sensor_size': [2560, 832],
+        'measured_column_span': columns,
+        'measured_row_span': rows,
+        'measured_bbox': measured,
+        'measured_hull_uv': region['hull_uv'],
+        'extrapolated': extrapolated,
+        'mathematical_sensor_roi': [0, 0, 2560, 832],
+        'point_count_grid': region['counts'],
+    }
+    if params is not None:
+        result['model_domain'] = 'full_sensor_after_projection_checks'
+    return result
+
+
 def accepts_roi(region, roi):
     """Require the whole sensor rectangle inside the hull and occupied cells."""
     x, y, width, height = roi

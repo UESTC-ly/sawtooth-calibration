@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from PIL import ImageDraw, ImageFont
 import joint_calibration as joint
-from calibration_region import coverage, segment_residuals, vertex_offsets
+from calibration_region import coverage, region_summary, segment_residuals, vertex_offsets
 from vertices import locate
 
 import numpy as np
@@ -48,6 +48,27 @@ def split_edges(x, y):
         yield x, y
 
 
+def merge_fragments(edges):
+    """Join interrupted samples only when neighboring fragments remain collinear."""
+    merged = []
+    for x, y in edges:
+        if merged:
+            previous_x, previous_y = merged[-1]
+            gap = x[0] - previous_x[-1] - 1
+            if 0 <= gap <= 256:
+                first_slope, first_intercept = np.polyfit(previous_x, previous_y, 1)
+                second_slope, _ = np.polyfit(x, y, 1)
+                predicted = first_slope * x[0] + first_intercept
+                if (np.sign(first_slope) == np.sign(second_slope)
+                        and abs(first_slope - second_slope) <= 0.08
+                        and abs(predicted - y[0]) <= max(5, 0.02 * gap)):
+                    merged[-1] = (np.concatenate((previous_x, x)),
+                                  np.concatenate((previous_y, y)))
+                    continue
+        merged.append((x, y))
+    return merged
+
+
 def detect(image, threshold=24):
     x = np.flatnonzero(image.max(axis=0) >= threshold)
     y = image[:, x].argmax(axis=0)
@@ -60,27 +81,24 @@ def detect(image, threshold=24):
     for idx in np.split(np.arange(len(x)), breaks):
         if len(idx) >= 28:
             edges.extend(split_edges(x[idx], center[idx]))
-    return edges
+    return merge_fragments(edges)
 
 def extract_samples(paths, threshold):
     groups = []
     for frame, path in enumerate(paths):
         edges = detect(read_frame(path), threshold)
         # A change in slope advances one edge. Equal slopes span a missing side.
-        if len(edges) < 6:
-            raise ValueError(f'{path.name} 有效斜边过少，请调整阈值或检查图像')
+        if len(edges) < 2:
+            raise ValueError(f'{path.name} 至少需要两条可见斜边，请检查图像和灰度阈值')
         slopes = np.array([y[-1] < y[0] for x, y in edges])
-        if min(slopes.sum(), (~slopes).sum()) < 3:
-            raise ValueError(f'{path.name} 需要至少三条上升边和三条下降边')
-        ids = np.r_[0, np.cumsum(np.where(slopes[1:] == slopes[:-1], 2, 1))]
-        # Origin is the first observed valley bounded by two adjacent segments.
-        valleys = [i for i in range(1, len(edges)) if slopes[i] and not slopes[i-1]
-                   and edges[i][0][0]-edges[i-1][0][-1] < 8]
-        if not valleys:
-            raise ValueError(f'{path.name} 缺少可定位的齿谷')
-        ids -= ids[valleys[0]]
+        # Anchor the tooth numbering to the first observed edge. Its parity
+        # identifies a rising or falling side, so a visible valley is optional.
+        ids = np.r_[0 if slopes[0] else 1,
+                    np.cumsum(np.where(slopes[1:] == slopes[:-1], 2, 1))]
+        ids[1:] += ids[0]
         for edge, (x, y) in zip(ids, edges):
-            keep = (x >= x[0]+6) & (x <= x[-1]-6)
+            margin = max(6, int(np.ceil(0.1 * (x[-1] - x[0] + 1))))
+            keep = (x >= x[0]+margin) & (x <= x[-1]-margin)
             groups.extend((frame, edge, u, v) for u, v in zip(x[keep], y[keep]))
     return np.asarray(groups)
 
@@ -191,6 +209,7 @@ def calibrate(paths, pitch, height, threshold=24):
                   columns=[int(samples[:,2].min()), int(samples[:,2].max())],
                   normal_rmse_px=normal, fit=fit, vertex_validation=validation,
                   vertex_errors=vertex_statistics(vertices, samples, params, pitch, height, names),
+                  coverage=region_summary(samples, params),
                   validation=statistics(samples, held, names), sensor_roi=region, frames=[])
     for frame, name in enumerate(names):
         use = samples[:,0] == frame
