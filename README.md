@@ -66,6 +66,14 @@ python -m pip install -r requirements.txt
 python sawtooth_app.py
 ```
 
+如果 Windows 中的 `python` 只是 Microsoft Store 占位命令，或者尚未安装 Python，可使用 `uv` 直接运行。首次运行需要联网下载依赖。
+
+```powershell
+uv run --with numpy --with pillow sawtooth_app.py
+```
+
+启动后，终端会打印类似 `http://127.0.0.1:54321` 的地址。把这个地址复制到浏览器即可。程序使用随机空闲端口，因此端口号每次可能不同。
+
 Windows 用户安装依赖后也可双击 StartCalibration.cmd。脚本优先使用仓库内的 .venv 环境。
 
 ## 许可
