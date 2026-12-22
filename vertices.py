@@ -45,6 +45,21 @@ def sensor_point(point, k1, k2):
     return None
 
 
+def projected_vertex(index, frame, params):
+    """Project an indexed, known sawtooth corner back into sensor pixels."""
+    matrix = np.append(params[:8], 1.).reshape(3, 3)
+    shift = np.zeros(2) if frame == 0 else params[8 + 2*(frame-1):10 + 2*(frame-1)]
+    target = np.array([index + shift[0], index % 2 + shift[1], 1.])
+    try:
+        distorted = np.linalg.solve(matrix, target)
+    except np.linalg.LinAlgError:
+        return None
+    if abs(distorted[2]) < 1e-12:
+        return None
+    distorted = distorted[:2] / distorted[2]
+    return sensor_point(distorted, *params[-4:-2])
+
+
 def measured_vertices(group):
     """Fit disjoint end windows before calibration, independent of H and lens parameters."""
     edges = {i: group[group[:, 1] == i, 2:] for i in np.unique(group[:, 1]).astype(int)}
@@ -100,11 +115,19 @@ def locate(group, params):
     k1, k2 = params[-4:-2]
     lines = {}
     ends = {}
+    line_scatter = {}
     for edge in np.unique(group[:, 1]).astype(int):
         pixels = group[group[:, 1] == edge, 2:]
         uv = (pixels - [1280, 416]) / 1000
         r = (uv**2).sum(axis=1)
-        lines[edge] = line(uv * (1 + k1*r + k2*r*r)[:, None])
+        corrected = uv * (1 + k1*r + k2*r*r)[:, None]
+        lines[edge] = line(corrected)
+        if lines[edge] is None:
+            line_scatter[edge] = np.inf
+        else:
+            slope, intercept = lines[edge]
+            residual = corrected[:, 1] - slope*corrected[:, 0] - intercept
+            line_scatter[edge] = np.sqrt(np.mean(residual**2)) / np.hypot(1, slope) * 1000
         ends[edge] = pixels[[0, -1]]
 
     def supported(uv, index, sides):
@@ -115,20 +138,19 @@ def locate(group, params):
             endpoint = start if index == edge else end
             if np.linalg.norm(uv - endpoint) > 0.5 * np.linalg.norm(end - start):
                 return False
+            distorted = (uv - [1280, 416]) / 1000
+            radius2 = distorted @ distorted
+            distorted *= 1 + k1*radius2 + k2*radius2**2
+            if lines[edge] is None:
+                return False
+            slope, intercept = lines[edge]
+            distance = abs(distorted[1] - slope*distorted[0] - intercept)
+            distance *= 1000 / np.hypot(1, slope)
+            if distance > max(2., 3*line_scatter[edge]):
+                return False
         return True
 
     direct = measured_vertices(group)
-    corrected = {}
-    for i, vertex in direct.items():
-        uv = (np.array(vertex['sensor_uv']) - [1280, 416]) / 1000
-        r = uv @ uv
-        corrected[i] = uv * (1 + k1*r + k2*r*r)
-    baselines = {}
-    for parity in (0, 1):
-        points = [point for i, point in corrected.items() if i % 2 == parity]
-        if len(points) >= 3:
-            baselines[parity] = line(points)
-
     vertices = []
     for index in range(min(lines), max(lines)+2):
         sides = [i for i in (index-1, index) if i in lines]
@@ -137,9 +159,9 @@ def locate(group, params):
         if index in direct:
             vertex.update(method='two_edges', **direct[index])
         elif len(sides) == 1:
-            point = intersection(lines[sides[0]], baselines.get(index % 2))
-            candidate = sensor_point(point, k1, k2)
+            candidate = projected_vertex(index, int(group[0, 0]), params)
             if supported(candidate, index, sides):
-                vertex.update(method='one_edge', sensor_uv=candidate.tolist())
+                vertex.update(method='one_edge', sensor_uv=candidate.tolist(),
+                              estimate='calibration_model_projection')
         vertices.append(vertex)
     return vertices

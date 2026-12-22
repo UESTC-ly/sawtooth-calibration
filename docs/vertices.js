@@ -36,6 +36,21 @@ function sensorPoint(point, k1, k2) {
   return x >= 0 && x < 2560 && y >= 0 && y < 832 ? [x, y] : null
 }
 
+function projectedVertex(index, frame, params) {
+  const [h0, h1, h2, h3, h4, h5, h6, h7] = params
+  const dx = frame ? params[8 + 2 * (frame - 1)] : 0
+  const dz = frame ? params[9 + 2 * (frame - 1)] : 0
+  const targetX = index + dx, targetZ = (index & 1) + dz
+  const a = h0 - targetX * h6, b = h1 - targetX * h7
+  const c = h3 - targetZ * h6, d = h4 - targetZ * h7
+  const e = targetX - h2, f = targetZ - h5
+  const determinant = a * d - b * c
+  if (Math.abs(determinant) < 1e-12) return null
+  const u = (e * d - b * f) / determinant
+  const v = (a * f - e * c) / determinant
+  return sensorPoint([u, v], params.at(-2), params.at(-1))
+}
+
 function measuredVertices(group) {
   const edges = new Map()
   for (const point of group) {
@@ -95,15 +110,26 @@ function jointConstraints(samples, frameCount) {
 
 function locateVertices(group, params) {
   const k1 = params.at(-2), k2 = params.at(-1)
-  const lines = new Map(), ends = new Map()
+  const lines = new Map(), ends = new Map(), lineScatter = new Map()
   const ids = [...new Set(group.map(p => p.edge))]
   for (const id of ids) {
     const edge = group.filter(p => p.edge === id)
     ends.set(id, [edge[0], edge.at(-1)])
-    lines.set(id, fitLine(edge.map(({u, v, r}) => {
+    const corrected = edge.map(({u, v, r}) => {
       const scale = 1 + k1*r + k2*r*r
       return [u * scale, v * scale]
-    })))
+    })
+    const fitted = fitLine(corrected)
+    lines.set(id, fitted)
+    if (!fitted) {
+      lineScatter.set(id, Infinity)
+      continue
+    }
+    const [slope, intercept] = fitted
+    const scatter = Math.sqrt(corrected.reduce((sum, [u, v]) =>
+      sum + (v - slope*u - intercept)**2, 0) / corrected.length) /
+      Math.hypot(1, slope) * 1000
+    lineScatter.set(id, scatter)
   }
 
   function supported(uv, index, sides) {
@@ -111,20 +137,19 @@ function locateVertices(group, params) {
       const [start, end] = ends.get(edge)
       const endpoint = index === edge ? start : end
       const length = Math.hypot(end.x - start.x, end.y - start.y)
-      return Math.hypot(uv[0] - endpoint.x, uv[1] - endpoint.y) <= length / 2
+      if (Math.hypot(uv[0] - endpoint.x, uv[1] - endpoint.y) > length / 2) return false
+      const u = (uv[0] - 1280) / 1000, v = (uv[1] - 416) / 1000
+      const r = u*u + v*v, scale = 1 + k1*r + k2*r*r
+      const fitted = lines.get(edge)
+      if (!fitted) return false
+      const [slope, intercept] = fitted
+      const distance = Math.abs(v*scale - slope*u*scale - intercept) /
+        Math.hypot(1, slope) * 1000
+      return distance <= Math.max(2, 3 * lineScatter.get(edge))
     })
   }
 
   const direct = measuredVertices(group)
-  const rows = [[], []]
-  for (const [id, {uv}] of direct) {
-    const u = (uv[0] - 1280) / 1000, v = (uv[1] - 416) / 1000
-    const r = u*u + v*v
-    const scale = 1 + k1*r + k2*r*r
-    rows[id & 1].push([u * scale, v * scale])
-  }
-  // Never use an estimated vertex to support another estimate.
-  const baselines = rows.map(row => row.length >= 3 ? fitLine(row) : null)
   const vertices = []
   for (let index = ids[0]; index <= ids.at(-1) + 1; index++) {
     const edges = [index - 1, index].filter(edge => lines.has(edge))
@@ -137,11 +162,11 @@ function locateVertices(group, params) {
       vertex.side_weights = weights
       vertex.window_sizes = windows.map(points => points.length)
     } else if (edges.length === 1) {
-      const point = intersectLines(lines.get(edges[0]), baselines[index & 1])
-      const uv = sensorPoint(point, k1, k2)
+      const uv = projectedVertex(index, group[0].frame, params)
       if (supported(uv, index, edges)) {
         vertex.method = 'one_edge'
         vertex.sensor_uv = uv
+        vertex.estimate = 'calibration_model_projection'
       }
     }
     vertices.push(vertex)

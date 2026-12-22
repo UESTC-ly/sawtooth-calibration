@@ -284,13 +284,13 @@ def report_html(report, previews):
         panel.save(stream, 'PNG')
         encoded = base64.b64encode(stream.getvalue()).decode('ascii')
         methods = [v['method'] for v in frame['vertices']]
-        legend = (f'黄点 · 双边交点 {methods.count("two_edges")}　'
-                  f'粉框 · 单边估算 {methods.count("one_edge")}　未定位 {methods.count("unresolved")}')
+        legend = (f'黄点 · 双边实测交点 {methods.count("two_edges")}　'
+                  f'粉框 · 模型反投影 {methods.count("one_edge")}　未定位 {methods.count("unresolved")}')
         charts.append(f'<figure><figcaption>{html.escape(frame["name"])}　{frame["points"]} 点　{legend}</figcaption>'
                       f'<img alt="齿边及最大误差位置" src="data:image/png;base64,{encoded}"></figure>')
     left, right = report['columns']
     check = report['vertex_validation']
-    summary = f"单边定位验证成功 {check['resolved']} / {check['attempts']} 次。"
+    summary = f"缺一侧时模型反投影验证成功 {check['resolved']} / {check['attempts']} 次。"
     if check['resolved']:
         summary += f"相对双边交点的平均偏差 {check['mean_px']:.2f} px，最大偏差 {check['max_px']:.2f} px。"
     return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
@@ -313,7 +313,7 @@ img{{width:100%;margin-top:6px}}p{{color:#405567}}@media print{{body{{font-size:
 绝对测量精度需用独立已知尺寸验证。</p>
 <h2>齿边识别与最大残差</h2>
 <p>{summary} 逐边移除已识别的样本，保留边号重新标定，比较估算位置与原双边交点。真实缺线区域的精度需独立验证。</p>
-<p>黄点由相邻实测斜边求交并参与拟合。粉框为单边估算，仅供检查，虚线表示延长段。采样范围按实测轮廓统计。</p>
+<p>黄点由相邻实测斜边求交并参与拟合。粉框按已知顶点编号和标定模型反投影，仅供检查，不参与拟合。虚线连接可见边端点与模型预测点。采样范围按实测轮廓统计。</p>
 <p>蓝绿线标出参与拟合的两类斜边，数字为边号，橙圈标出每帧拟合残差最大的位置。
 第一帧的 0 号上升边起点为坐标原点，X 向右，Z 指向齿峰。假设拍摄时相机和激光器固定，标定板仅平移。
 两端无采样区域属于外推。</p>{''.join(charts)}</html>"""

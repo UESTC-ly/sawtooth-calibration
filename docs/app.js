@@ -217,7 +217,7 @@ function escapeText(value) {
 
 function legend(frame) {
   const count = method => frame.vertices.filter(v => v.method === method).length
-  return '黄点 · 双边交点 ' + count('two_edges') + '　粉框 · 单边估算 ' +
+  return '黄点 · 双边实测交点 ' + count('two_edges') + '　粉框 · 模型反投影 ' +
     count('one_edge') + '　未定位 ' + count('unresolved')
 }
 
