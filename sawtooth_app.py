@@ -12,7 +12,7 @@ from pathlib import Path
 from PIL import ImageDraw, ImageFont
 import joint_calibration as joint
 from calibration_region import coverage, region_summary, segment_residuals, vertex_offsets
-from vertices import locate
+from vertices import locate, visible_peak
 
 import numpy as np
 from PIL import Image
@@ -83,10 +83,11 @@ def detect(image, threshold=24):
             edges.extend(split_edges(x[idx], center[idx]))
     return merge_fragments(edges)
 
-def extract_samples(paths, threshold):
+def extract_samples(paths, threshold, peak_maps=None):
     groups = []
     for frame, path in enumerate(paths):
-        edges = detect(read_frame(path), threshold)
+        image = read_frame(path)
+        edges = detect(image, threshold)
         # A change in slope advances one edge. Equal slopes span a missing side.
         if len(edges) < 2:
             raise ValueError(f'{path.name} 至少需要两条可见斜边，请检查图像和灰度阈值')
@@ -96,6 +97,9 @@ def extract_samples(paths, threshold):
         ids = np.r_[0 if slopes[0] else 1,
                     np.cumsum(np.where(slopes[1:] == slopes[:-1], 2, 1))]
         ids[1:] += ids[0]
+        if peak_maps is not None:
+            peak_maps.append({edge: visible_peak(image, edge, x, y)
+                              for edge, (x, y) in zip(ids, edges)})
         for edge, (x, y) in zip(ids, edges):
             margin = max(6, int(np.ceil(0.1 * (x[-1] - x[0] + 1))))
             keep = (x >= x[0]+margin) & (x <= x[-1]-margin)
@@ -115,12 +119,8 @@ def check_projection(params, samples):
     if not np.all(np.isfinite(pixel)) or joint.rms(pixel) > 5:
         raise ValueError('齿边匹配不稳定，请核对亮线方向、图像阈值和齿号')
     # Reject a fold or projection pole anywhere inside the sensor.
-    radial = np.linspace(0, (1280**2+416**2)/1e6, 201)
-    k1, k2 = params[-4:-2]
-    if np.min(1 + 3*k1*radial + 5*k2*radial**2) <= 0:
-        raise ValueError('镜头映射在视野内发生折返，请检查齿边识别')
-    if (abs(params[6])*1.28 + abs(params[7])*.416)*max(1+k1*radial+k2*radial**2) >= 1:
-        raise ValueError('投影在传感器范围内可能出现奇点，请检查图像')
+    if not joint.valid_projection(params):
+        raise ValueError('视野内出现投影奇点或折返风险，请核对齿边识别。')
     return joint.rms(pixel)
 
 
@@ -170,12 +170,14 @@ def calibrate(paths, pitch, height, threshold=24):
     if not all(np.isfinite(v) and v > 0 for v in (pitch, height)) or not 5 <= threshold <= 255:
         raise ValueError('齿距和齿高必须是正数，灰度阈值应在 5 至 255 之间')
     names = [path.name for path in paths]
-    samples = extract_samples(paths, threshold)
+    peak_maps = []
+    samples = extract_samples(paths, threshold, peak_maps)
     params = joint.fit(samples)
     normal = check_projection(params, samples)
     residual = segment_residuals(params, samples, pitch, height)
     held = np.empty_like(residual)
-    vertices = [locate(samples[samples[:,0] == i], params) for i in range(len(names))]
+    vertices = [locate(samples[samples[:,0] == i], params, peaks)
+                for i, peaks in enumerate(peak_maps)]
     references = [{v['index']: v['sensor_uv'] for v in frame if v['method'] == 'two_edges'}
                   for frame in vertices]
     checks = []
@@ -189,7 +191,7 @@ def calibrate(paths, pitch, height, threshold=24):
             if not targets:
                 continue
             remaining = samples[(samples[:,0] == i) & ~select]
-            estimated = {v['index']: v['sensor_uv'] for v in locate(remaining, trial)
+            estimated = {v['index']: v['sensor_uv'] for v in locate(remaining, trial, peak_maps[i])
                          if v['method'] == 'one_edge'}
             for index in sorted(targets):
                 distance = None
@@ -200,6 +202,11 @@ def calibrate(paths, pitch, height, threshold=24):
     validation = dict(attempts=len(checks), resolved=len(distances), checks=checks,
                       mean_px=float(np.mean(distances)) if distances else None,
                       max_px=max(distances, default=None))
+    peak_checks = [item for item in checks if item['index'] % 2]
+    offsets = [item['distance_px'] for item in peak_checks if item['distance_px'] is not None]
+    validation['peaks'] = dict(attempts=len(peak_checks), resolved=len(offsets),
+                               mean_px=float(np.mean(offsets)) if offsets else None,
+                               max_px=max(offsets, default=None))
     result = joint.model(params, pitch, height, samples)
     fit = statistics(samples, residual, names)
     result['data'].update(CalibrationError=fit['mean_mm'],
@@ -243,6 +250,9 @@ def preview(path, group, worst, vertices=()):
         y -= top
         if vertex['method'] == 'two_edges':
             pen.ellipse((x-9, y-9, x+9, y+9), fill='#ffdf46')
+        elif vertex.get('estimate') == 'visible_peak':
+            pen.line([(x-10, y+10), (x, y-10), (x+10, y+10), (x-10, y+10)],
+                     fill='#95f96c', width=3)
         else:
             edge = vertex['edges'][0]
             segment = group[group[:,1] == edge]
@@ -284,15 +294,22 @@ def report_html(report, previews):
         panel.save(stream, 'PNG')
         encoded = base64.b64encode(stream.getvalue()).decode('ascii')
         methods = [v['method'] for v in frame['vertices']]
-        legend = (f'黄点 · 双边实测交点 {methods.count("two_edges")}　'
-                  f'粉框 · 模型反投影 {methods.count("one_edge")}　未定位 {methods.count("unresolved")}')
+        peaks = [v for v in frame['vertices'] if v.get('estimate') == 'visible_peak']
+        legend = (f'黄点 · 双边交点 {methods.count("two_edges")}　绿△ · 可见峰端 {len(peaks)}　'
+                  f'粉框 · 估算谷底 {methods.count("one_edge")-len(peaks)}　未定位 {methods.count("unresolved")}')
+        details = '　'.join(f"边 {v['edges'][0]}  {v['model_distance_px']:.2f} px" for v in peaks)
         charts.append(f'<figure><figcaption>{html.escape(frame["name"])}　{frame["points"]} 点　{legend}</figcaption>'
-                      f'<img alt="齿边及最大误差位置" src="data:image/png;base64,{encoded}"></figure>')
+                      f'<img alt="齿边及最大误差位置" src="data:image/png;base64,{encoded}">'
+                      + (f'<p>峰端与模型预测的距离　{details}</p>' if peaks else '') + '</figure>')
     left, right = report['columns']
     check = report['vertex_validation']
-    summary = f"缺一侧时模型反投影验证成功 {check['resolved']} / {check['attempts']} 次。"
+    summary = f"单边定位验证成功 {check['resolved']} / {check['attempts']} 次。"
     if check['resolved']:
         summary += f"相对双边交点的平均偏差 {check['mean_px']:.2f} px，最大偏差 {check['max_px']:.2f} px。"
+    peaks = check['peaks']
+    summary += f"其中峰端定位成功 {peaks['resolved']} / {peaks['attempts']} 次。"
+    if peaks['resolved']:
+        summary += f"峰端平均偏差 {peaks['mean_px']:.2f} px，最大偏差 {peaks['max_px']:.2f} px。"
     return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <title>锯齿标定误差报告</title>
 <style>body{{font:16px/1.65 "Microsoft YaHei",sans-serif;max-width:1150px;margin:4% auto;padding:0 3%;color:#162f40}}
@@ -313,7 +330,7 @@ img{{width:100%;margin-top:6px}}p{{color:#405567}}@media print{{body{{font-size:
 绝对测量精度需用独立已知尺寸验证。</p>
 <h2>齿边识别与最大残差</h2>
 <p>{summary} 逐边移除已识别的样本，保留边号重新标定，比较估算位置与原双边交点。真实缺线区域的精度需独立验证。</p>
-<p>黄点由相邻实测斜边求交并参与拟合。粉框按已知顶点编号和标定模型反投影，仅供检查，不参与拟合。虚线连接可见边端点与模型预测点。采样范围按实测轮廓统计。</p>
+<p>黄点由相邻斜边求交并参与拟合。绿三角标出单边亮线的可见峰端，粉框和虚线标出模型估算的谷底。两者仅供核对。峰端与模型预测的距离反映两者的一致性，亮线提前中断时可能偏离真实尖点。</p>
 <p>蓝绿线标出参与拟合的两类斜边，数字为边号，橙圈标出每帧拟合残差最大的位置。
 第一帧的 0 号上升边起点为坐标原点，X 向右，Z 指向齿峰。假设拍摄时相机和激光器固定，标定板仅平移。
 两端无采样区域属于外推。</p>{''.join(charts)}</html>"""

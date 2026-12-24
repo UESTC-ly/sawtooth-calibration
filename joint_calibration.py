@@ -24,22 +24,22 @@ def make_model(width, height, lens_center, focal_length, homography):
 
 def evaluate(params, samples):
     frame, edge, x, y = samples.T
-    u, v = (x - 1280) / 1000, (y - 416) / 1000
+    k1, k2, cx, cy = params[-4:]
+    u, v = (x - 1280) / 1000 - cx, (y - 416) / 1000 - cy
     h = np.append(params[:8], 1).reshape(3, 3)
     dx, dz = np.vstack(([0, 0], params[8:-4].reshape(-1, 2)))[frame.astype(int)].T
-    k1, k2, p1, p2 = params[-4:]
     r = u*u + v*v
     scale = 1 + k1*r + k2*r*r
-    a = u*scale + 2*p1*u*v + p2*(r + 2*u*u)
-    b = v*scale + 2*p2*u*v + p1*(r + 2*v*v)
+    # H uses sensor-centered coordinates throughout optimization.
+    a, b = u*scale + cx, v*scale + cy
     # X in half-pitches, Z in tooth heights. Each edge obeys Z = m X + c.
     m = 1 - 2*(edge % 2)
     c = edge % 2 + dz - m*(edge + dx)
     l, n, t = h[1,:,None] - h[0,:,None]*m - h[2,:,None]*c
     radial = 2*k1 + 4*k2*r
-    cross = u*v*radial + 2*p1*u + 2*p2*v
-    gu = l*(scale + u*u*radial + 2*p1*v + 6*p2*u) + n*cross
-    gv = n*(scale + v*v*radial + 6*p1*v + 2*p2*u) + l*cross
+    cross = u*v*radial
+    gu = l*(scale + u*u*radial) + n*cross
+    gv = n*(scale + v*v*radial) + l*cross
     # First-order normal distance to the projected line, in sensor pixels.
     return 1000*(l*a + n*b + t)/np.hypot(gu, gv)
 
@@ -57,9 +57,38 @@ def fit(samples, count=None):
     params[:8], _, rank, _ = np.linalg.lstsq(rows, intercept, rcond=None)
     if rank < 8:
         raise ValueError('首帧齿边约束不足')
-    samples, base_weights = joint_constraints(samples)
-    if count is None:
-        count = len(params)-2
+    rows, weights = joint_constraints(samples)
+    fixed = optimize(params, rows, weights, len(params)-2 if count is None else count)
+    # Center derivatives vanish at zero distortion. Refine only after fitting k1,k2.
+    if count is not None or len(np.unique(edge)) < 6:
+        return fixed
+    try:
+        refined = optimize(fixed, rows, weights, len(params))
+    except np.linalg.LinAlgError:
+        return fixed
+    if (np.all(abs(refined[-2:]) < [1.28, .416]) and valid_projection(refined)
+            and rms(evaluate(refined, samples)) < 0.95*rms(evaluate(fixed, samples))):
+        return refined
+    return fixed
+
+
+def valid_projection(params):
+    extent = np.array([1.28, .416])
+    k1, k2, cx, cy = params[-4:]
+    far = extent + np.abs([cx, cy])
+    rmax = far @ far
+    # The radial derivative and the displacement bound are quadratic in r².
+    radii = [0., rmax]
+    if k2:
+        radii.extend(np.clip([-3*k1/(10*k2), -k1/(2*k2)], 0, rmax))
+    r = np.array(radii)
+    bound = abs(params[6:8])
+    shift = np.max(abs(k1*r + k2*r*r))
+    return (np.min(1 + 3*k1*r + 5*k2*r*r) > 0
+            and bound @ extent + shift*(bound @ far) < 1)
+
+
+def optimize(params, samples, base_weights, count):
     for iteration in range(35):
         error = evaluate(params, samples)
         robust = np.minimum(1, (5 if iteration < 4 else 1)/np.maximum(abs(error), 1e-9))
@@ -68,7 +97,7 @@ def fit(samples, count=None):
                                for step in np.eye(len(params))[:count]*1e-6])
         update, _, rank, _ = np.linalg.lstsq(jac*weights[:, None], -error*weights, rcond=None)
         if rank < count:
-            raise ValueError('Insufficient constraints')
+            raise np.linalg.LinAlgError('Insufficient constraints')
         if np.linalg.norm(update) < 1e-8:
             break
         for fraction in (1, .5, .25, .125, .0625):
@@ -105,9 +134,13 @@ def segment_errors(samples, residuals, names=None):
 
 def model(params, pitch, height, samples=None):
     matrix = np.append(params[:8], 1).reshape(3, 3)
+    # V2 applies H relative to LensCenter. Absorb the coordinate shift into H.
+    center = params[-2:]
+    matrix[:, 2] += matrix[:, :2] @ center
+    matrix /= matrix[2, 2]
     matrix[0] *= pitch / 2
     matrix[1] *= height
-    result = make_model(2560, 832, (1280, 416), 1000, matrix.ravel().tolist())
+    result = make_model(2560, 832, [1280, 416] + 1000*center, 1000, matrix.ravel().tolist())
     result['data']['LensCoefficients'] = [*params[-4:-2], 0, 0, 0, 0, 0]
     if samples is not None:
         result['data']['CalibratedRegion'] = calibrated_region(params, samples, pitch, height)

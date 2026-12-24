@@ -51,7 +51,7 @@ hr{border:0;border-top:1px solid #e0e7ec;margin:22px 0}
 <p id="vertices"></p>
 <p id="check"></p>
 <p id="coverage"></p>
-<p>黄点参与拟合。粉框为单边估算，仅供检查。采样范围按实测轮廓统计。</p>
+<p>黄点参与拟合。绿三角为可见峰端，粉框为估算谷底，两者仅供核对。</p>
 <div id="metrics" class="metrics"></div>
 <p id="position"></p>
 <p>橙圈表示当前帧拟合残差最大的点。请核对齿边编号，漏掉单条斜边时编号应跳过一位。整齿缺失时请补拍。</p>
@@ -108,7 +108,9 @@ async function preview(){
   if(result){
     const frame=result.report.frames[i]
     const count=method=>frame.vertices.filter(v=>v.method===method).length
-    el('vertices').textContent='黄点 · 双边交点 '+count('two_edges')+'　粉框 · 单边估算 '+count('one_edge')+'　未定位 '+count('unresolved')
+    const peaks=frame.vertices.filter(v=>v.estimate==='visible_peak').length
+    el('vertices').textContent='黄点 · 双边交点 '+count('two_edges')+'　绿△ · 可见峰端 '+peaks+
+      '　粉框 · 估算谷底 '+(count('one_edge')-peaks)+'　未定位 '+count('unresolved')
     screen.replaceChildren(overlays[i])
     return
   }

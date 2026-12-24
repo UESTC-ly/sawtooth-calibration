@@ -25,11 +25,11 @@ def intersection(first, second):
     return np.array([x, a*x + b])
 
 
-def sensor_point(point, k1, k2):
+def sensor_point(point, k1, k2, cx=0., cy=0.):
     """Invert the radial polynomial on the sensor's monotonic radius interval."""
     if point is None:
         return None
-    low, high = 0., np.hypot(1.28, .416)
+    low, high = 0., np.hypot(1.28 + abs(cx), .416 + abs(cy))
     radius = np.linalg.norm(point)
     if high * (1 + k1*high**2 + k2*high**4) < radius:
         return None
@@ -39,7 +39,7 @@ def sensor_point(point, k1, k2):
             low = mid
         else:
             high = mid
-    uv = point * (1000 / (1 + k1*high**2 + k2*high**4)) + [1280, 416]
+    uv = point * (1000 / (1 + k1*high**2 + k2*high**4)) + [1280+1000*cx, 416+1000*cy]
     if 0 <= uv[0] < 2560 and 0 <= uv[1] < 832:
         return uv
     return None
@@ -57,7 +57,26 @@ def projected_vertex(index, frame, params):
     if abs(distorted[2]) < 1e-12:
         return None
     distorted = distorted[:2] / distorted[2]
-    return sensor_point(distorted, *params[-4:-2])
+    return sensor_point(distorted - params[-2:], *params[-4:])
+
+
+def visible_peak(image, edge, x, y):
+    """Pick a supported stripe center on the untrimmed, peak-facing end."""
+    step = 1 if edge % 2 else -1
+    x, y = x[::step][:12], y[::step][:12]
+    if (len(x) < 12 or x[0] in (0, 2559) or np.any(abs(np.diff(x)) != 1)
+            or np.min(y) < 5):
+        return None
+    light = image[:, x].max(axis=0)
+    bright = light >= 0.5 * np.median(light[5:])
+    # Require neighboring support towards the body of the tooth.
+    choices = np.flatnonzero(bright[:6] & bright[1:7] & bright[2:8])
+    if not len(choices):
+        return None
+    i = choices[np.argmin(y[choices])]
+    if np.median(y[8:]) - y[i] < 1 or y[i+1]-y[i] > 2 + abs(y[i+2]-y[i+1]):
+        return None
+    return np.array([x[i], y[i]])
 
 
 def measured_vertices(group):
@@ -111,44 +130,36 @@ def joint_constraints(samples):
     return np.vstack((samples, rows)), np.r_[weights, extra_weights]
 
 
-def locate(group, params):
+def locate(group, params, peaks=None):
     k1, k2 = params[-4:-2]
     lines = {}
     ends = {}
     line_scatter = {}
     for edge in np.unique(group[:, 1]).astype(int):
         pixels = group[group[:, 1] == edge, 2:]
-        uv = (pixels - [1280, 416]) / 1000
+        uv = (pixels - [1280, 416]) / 1000 - params[-2:]
         r = (uv**2).sum(axis=1)
         corrected = uv * (1 + k1*r + k2*r*r)[:, None]
         lines[edge] = line(corrected)
-        if lines[edge] is None:
-            line_scatter[edge] = np.inf
-        else:
+        if lines[edge] is not None:
             slope, intercept = lines[edge]
             residual = corrected[:, 1] - slope*corrected[:, 0] - intercept
             line_scatter[edge] = np.sqrt(np.mean(residual**2)) / np.hypot(1, slope) * 1000
         ends[edge] = pixels[[0, -1]]
 
-    def supported(uv, index, sides):
-        if uv is None:
+    def supported(uv, index, edge):
+        if uv is None or lines[edge] is None:
             return False
-        for edge in sides:
-            start, end = ends[edge]
-            endpoint = start if index == edge else end
-            if np.linalg.norm(uv - endpoint) > 0.5 * np.linalg.norm(end - start):
-                return False
-            distorted = (uv - [1280, 416]) / 1000
-            radius2 = distorted @ distorted
-            distorted *= 1 + k1*radius2 + k2*radius2**2
-            if lines[edge] is None:
-                return False
-            slope, intercept = lines[edge]
-            distance = abs(distorted[1] - slope*distorted[0] - intercept)
-            distance *= 1000 / np.hypot(1, slope)
-            if distance > max(2., 3*line_scatter[edge]):
-                return False
-        return True
+        start, end = ends[edge]
+        endpoint = start if index == edge else end
+        if np.linalg.norm(uv - endpoint) > 0.5 * np.linalg.norm(end - start):
+            return False
+        point = (uv - [1280, 416]) / 1000 - params[-2:]
+        r = point @ point
+        u, v = point * (1 + k1*r + k2*r*r)
+        slope, intercept = lines[edge]
+        distance = 1000 * abs(v - slope*u - intercept) / np.hypot(1, slope)
+        return distance <= max(2., 3*line_scatter[edge])
 
     direct = measured_vertices(group)
     vertices = []
@@ -158,9 +169,26 @@ def locate(group, params):
                       method='unresolved', edges=sides, sensor_uv=None)
         if index in direct:
             vertex.update(method='two_edges', **direct[index])
-        elif len(sides) == 1:
+        elif index % 2 and peaks is not None:
+            # One fragment can stop short of the tip even when both IDs exist.
             candidate = projected_vertex(index, int(group[0, 0]), params)
-            if supported(candidate, index, sides):
+            matches = []
+            for edge in sides:
+                peak = peaks.get(edge)
+                if candidate is None or not supported(peak, index, edge):
+                    continue
+                distance = float(np.linalg.norm(peak - candidate))
+                start, end = ends[edge]
+                if distance <= max(5., 0.06 * np.linalg.norm(end-start)):
+                    matches.append((edge, peak, distance))
+            if len(matches) == 1:
+                edge, peak, distance = matches[0]
+                vertex.update(method='one_edge', edges=[edge], sensor_uv=peak.tolist(),
+                              estimate='visible_peak', model_uv=candidate.tolist(),
+                              model_distance_px=distance)
+        elif index % 2 == 0 and len(sides) == 1:
+            candidate = projected_vertex(index, int(group[0, 0]), params)
+            if supported(candidate, index, sides[0]):
                 vertex.update(method='one_edge', sensor_uv=candidate.tolist(),
                               estimate='calibration_model_projection')
         vertices.append(vertex)

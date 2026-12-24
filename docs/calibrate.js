@@ -117,15 +117,21 @@ function coverage(points) {
 }
 
 function model(params, grids, report) {
-  const rowX = Array.from(params.slice(0, 3), x => x * report.pitch_mm / 2)
-  const rowZ = Array.from(params.slice(3, 6), z => z * report.height_mm)
+  const cx = params.at(-2), cy = params.at(-1)
+  // The exported homography acts on coordinates relative to LensCenter.
+  const denom = 1 + params[6]*cx + params[7]*cy
+  function row(i, scale, offset) {
+    const a = params[i], b = params[i+1]
+    return [a, b, offset + a*cx + b*cy].map(value => value * scale / denom)
+  }
   return {class: 'Image.SheetOfLight.Model', data: {
     FileVersion: 2, CurrentState: 'CALIBRATED', SkewMode: 'XZ_IN_LIGHT_PLANE',
-    FocalLength: 1000, SensorSize: {x: 2560, y: 832}, LensCenter: {x: 1280, y: 416},
+    FocalLength: 1000, SensorSize: {x: 2560, y: 832},
+    LensCenter: {x: 1280 + 1000*cx, y: 416 + 1000*cy},
     Skew: {x: 0, y: 1, z: 0},
-    Homography: [rowX, rowZ, [params[6], params[7], 1]],
+    Homography: [row(0, report.pitch_mm / 2, params[2]), row(3, report.height_mm, params[5]), row(6, 1, 1)],
     Pose: [[1,0,0,0], [0,1,0,0], [0,0,1,0], [0,0,0,1]],
-    LensCoefficients: [params.at(-2), params.at(-1), 0, 0, 0, 0, 0],
+    LensCoefficients: [params.at(-4), params.at(-3), 0, 0, 0, 0, 0],
     SheetCurve: [0,0,0,0,0,0], CalibratedRegion: grids,
     CalibrationError: report.fit.mean_mm, CalibrationErrorMax: report.fit.max_distance_mm.absolute
   }}
@@ -142,7 +148,7 @@ function vertexStatistics(references, samples, params, pitch, height, names) {
   const points = references.flatMap((group, frame) => group.map(vertex => {
     const [x, y] = vertex.sensor_uv
     const u = (x - 1280) / 1000, v = (y - 416) / 1000
-    const point = {frame, edge: vertex.index, x, y, u, v, r: u*u + v*v, vertex}
+    const point = {frame, edge: vertex.index, x, y, u, v, vertex}
     point.error = vertexOffset(params, point, pitch, height)
     vertex.fit_xz_mm = point.error
     vertex.held_xz_mm = null
@@ -188,12 +194,13 @@ function calibrate({images, names, pitch, height, threshold}) {
   if (![pitch, height].every(v => Number.isFinite(v) && v > 0) ||
       !Number.isInteger(threshold) || threshold < 5 || threshold > 255)
     throw Error('请检查尺寸和灰度阈值。')
-  const groups = images.map((image, i) => detect(image, threshold, i, names[i]))
+  const peaks = images.map(() => new Map())
+  const groups = images.map((image, i) => detect(image, threshold, i, names[i], peaks[i]))
   const samples = groups.flat()
   const params = fit(samples, names.length)
   const normal = checkedNormal(params, samples)
   for (const point of samples) point.error = residual(params, point, pitch, height)
-  const vertices = groups.map(group => locateVertices(group, params))
+  const vertices = groups.map((group, i) => locateVertices(group, params, peaks[i]))
   const references = vertices.map(frame => frame.filter(v => v.method === 'two_edges'))
   const checks = []
   const edges = [...new Set(samples.map(p => p.edge))]
@@ -207,7 +214,7 @@ function calibrate({images, names, pitch, height, threshold}) {
       const targets = frame.filter(v => v.edges.includes(edge))
       if (!targets.length) return
       const remaining = groups[i].filter(p => p.edge !== edge)
-      const estimates = locateVertices(remaining, trial)
+      const estimates = locateVertices(remaining, trial, peaks[i])
       for (const {index, sensor_uv} of targets) {
         const estimate = estimates.find(v => v.index === index && v.method === 'one_edge')
         let distance = null
@@ -219,12 +226,16 @@ function calibrate({images, names, pitch, height, threshold}) {
       }
     })
   }
-  const distances = checks.map(c => c.distance_px).filter(Number.isFinite)
-  const vertexValidation = {
-    attempts: checks.length, resolved: distances.length, checks,
-    mean_px: distances.length ? distances.reduce((sum, d) => sum + d, 0) / distances.length : null,
-    max_px: distances.length ? Math.max(...distances) : null
+  function summarizeChecks(items) {
+    const distances = items.map(c => c.distance_px).filter(Number.isFinite)
+    return {
+      attempts: items.length, resolved: distances.length,
+      mean_px: distances.length ? distances.reduce((sum, d) => sum + d, 0) / distances.length : null,
+      max_px: distances.length ? Math.max(...distances) : null
+    }
   }
+  const vertexValidation = {...summarizeChecks(checks), checks,
+                            peaks: summarizeChecks(checks.filter(c => c.index % 2))}
   const {region, grids, columns} = coverage(samples)
   const summarize = points => ({
     points: points.length,

@@ -110,6 +110,15 @@ function draw(bytes, points, frame) {
       ctx.beginPath()
       ctx.arc(x, y - top, 9, 0, 2*Math.PI)
       ctx.fill()
+    } else if (vertex.estimate === 'visible_peak') {
+      ctx.strokeStyle = '#95f96c'
+      ctx.lineWidth = 3
+      ctx.beginPath()
+      ctx.moveTo(x - 10, y - top + 10)
+      ctx.lineTo(x, y - top - 10)
+      ctx.lineTo(x + 10, y - top + 10)
+      ctx.closePath()
+      ctx.stroke()
     } else {
       const edge = vertex.edges[0]
       const segment = points.filter(p => p.edge === edge)
@@ -217,15 +226,21 @@ function escapeText(value) {
 
 function legend(frame) {
   const count = method => frame.vertices.filter(v => v.method === method).length
-  return '黄点 · 双边实测交点 ' + count('two_edges') + '　粉框 · 模型反投影 ' +
-    count('one_edge') + '　未定位 ' + count('unresolved')
+  const peaks = frame.vertices.filter(v => v.estimate === 'visible_peak').length
+  return '黄点 · 双边交点 ' + count('two_edges') + '　绿△ · 可见峰端 ' + peaks +
+    '　粉框 · 估算谷底 ' + (count('one_edge') - peaks) + '　未定位 ' + count('unresolved')
 }
 
 function vertexSummary(check) {
   const count = '单边定位验证成功 ' + check.resolved + ' / ' + check.attempts + ' 次。'
   if (!check.resolved) return count
-  return count + '相对双边交点的平均偏差 ' + check.mean_px.toFixed(2) +
+  let summary = count + '相对双边交点的平均偏差 ' + check.mean_px.toFixed(2) +
     ' px，最大偏差 ' + check.max_px.toFixed(2) + ' px。'
+  const peaks = check.peaks
+  summary += '其中峰端定位成功 ' + peaks.resolved + ' / ' + peaks.attempts + ' 次。'
+  if (peaks.resolved) summary += '峰端平均偏差 ' + peaks.mean_px.toFixed(2) +
+    ' px，最大偏差 ' + peaks.max_px.toFixed(2) + ' px。'
+  return summary
 }
 
 function jointSummary(vertices) {
@@ -267,8 +282,11 @@ function reportHtml(report) {
   let charts = ''
   report.frames.forEach((frame, i) => {
     rows += row(frame.name + ' 拟合', frame.fit) + row(frame.name + ' 留出', frame.validation)
+    const details = frame.vertices.filter(v => v.estimate === 'visible_peak')
+      .map(v => '边 ' + v.edges[0] + '  ' + v.model_distance_px.toFixed(2) + ' px').join('　')
     charts += '<figure>' + escapeText(frame.name) + '　' + frame.points + ' 点　' + legend(frame) +
-      '<img alt="齿边及最大残差" src="' + panels[i].toDataURL() + '"></figure>'
+      '<img alt="齿边及最大残差" src="' + panels[i].toDataURL() + '">' +
+      (details ? '<p>峰端与模型预测的距离　' + details + '</p>' : '') + '</figure>'
   })
   return `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <title>锯齿标定误差报告</title>
@@ -290,7 +308,7 @@ img{width:100%;margin-top:6px}p{color:#405567}@media print{body{font-size:11px}}
 整边留出时，各帧同时移除同一编号的齿边，重新标定后预测移除的数据。绝对测量精度需用独立已知尺寸验证。</p>
 <h2>齿边识别与最大残差</h2>
 <p>${vertexSummary(report.vertex_validation)} 逐边移除已识别的样本，保留边号重新标定，比较估算位置与原双边交点。真实缺线区域的精度需独立验证。</p>
-<p>黄点由相邻实测斜边求交并参与拟合。粉框为单边估算，仅供检查，虚线表示延长段。采样范围按实测轮廓统计。</p>
+<p>黄点由相邻斜边求交并参与拟合。绿三角标出单边亮线的可见峰端，粉框和虚线标出模型估算的谷底。两者仅供核对。峰端与模型预测的距离反映两者的一致性，亮线提前中断时可能偏离真实尖点。</p>
 <p>蓝绿线标出两类斜边，数字为边号，橙圈标出每帧拟合残差最大的位置。
 第一帧 0 号上升边起点为原点，X 向右，Z 指向齿峰。相机和激光器固定，标定板只平移。
 两端无采样区域属于外推。</p>${charts}</html>`

@@ -111,9 +111,10 @@ def vertex_offsets(params, samples, pitch, height):
     matrix[0] *= pitch / 2
     matrix[1] *= height
     frame, edge, x, y = samples.T
-    uv = (np.column_stack((x, y)) - [1280, 416])/1000
+    uv = (np.column_stack((x, y)) - [1280, 416])/1000 - params[-2:]
     r2 = np.sum(uv**2, axis=1)
     uv *= (1 + params[-4]*r2 + params[-3]*r2**2)[:, None]
+    uv += params[-2:]
     projected = np.column_stack((uv, np.ones(len(uv)))) @ matrix.T
     world = projected[:, :2]/projected[:, 2:]
     shifts = np.vstack(([0, 0], params[8:-4].reshape(-1, 2)))
